@@ -1,0 +1,70 @@
+{
+  "package": "qemu",
+  "effectiveTerms": "GPL-2.0-only",
+  "commercialUse": "allowed under the GPL",
+  "note": "The built core is QEMU (GPL-2.0-only overall, with files under LGPL-2.1, MIT and BSD terms) with this repository's patches and driver, and is distributed under the GPL version 2. The firmware it carries is SeaBIOS and SeaVGABIOS (LGPL-3.0-or-later), the binaries QEMU itself ships in pc-bios/. glib, pixman, zlib and libfdt are linked in statically.",
+  "components": [
+    {
+      "name": "chimera-core-qemu (integration)",
+      "license": "MIT (waterbox/chimera-disk.c and waterbox/guest-syscalls.c: GPL-2.0-or-later); patches/ under QEMU's terms",
+      "url": "https://github.com/ToolAssisted-run/chimera-core-qemu",
+      "commit": "{selfCommit}",
+      "file": "LICENSE",
+      "sourceUrl": "https://github.com/ToolAssisted-run/chimera-core-qemu/archive/{commit}.tar.gz"
+    },
+    {
+      "name": "QEMU",
+      "license": "GPL-2.0-only (with LGPL-2.1, MIT and BSD parts)",
+      "url": "https://www.qemu.org",
+      "commit": "{submodule:extern/qemu}",
+      "file": "extern/qemu/COPYING",
+      "sourceUrl": "https://gitlab.com/qemu-project/qemu/-/archive/{commit}/qemu-{commit}.tar.gz"
+    },
+    {
+      "name": "QEMU (LGPL parts)",
+      "license": "LGPL-2.1-or-later",
+      "url": "https://www.qemu.org",
+      "file": "extern/qemu/COPYING.LIB"
+    },
+    {
+      "name": "SeaBIOS (assets/bios-256k.bin) and SeaVGABIOS (assets/vgabios-*.bin), as shipped in QEMU's pc-bios",
+      "license": "LGPL-3.0-or-later",
+      "url": "https://www.seabios.org",
+      "file": "licenses/LGPL-3.0.txt",
+      "sourceUrl": "https://gitlab.com/qemu-project/seabios"
+    },
+    {
+      "name": "SeaBIOS and SeaVGABIOS (the GPL version 3 the LGPL refers to)",
+      "license": "GPL-3.0",
+      "url": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "file": "licenses/GPL-3.0.txt"
+    },
+    {
+      "name": "GLib",
+      "license": "LGPL-2.1-or-later",
+      "url": "https://gitlab.gnome.org/GNOME/glib",
+      "sourceUrl": "https://download.gnome.org/sources/glib/2.84/glib-2.84.4.tar.xz",
+      "file": "extern/qemu/COPYING.LIB"
+    },
+    {
+      "name": "pixman",
+      "license": "MIT",
+      "url": "https://www.pixman.org",
+      "sourceUrl": "https://cairographics.org/releases/pixman-0.46.2.tar.gz",
+      "file": "licenses/pixman-COPYING"
+    },
+    {
+      "name": "zlib",
+      "license": "Zlib",
+      "url": "https://zlib.net",
+      "sourceUrl": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+      "file": "licenses/zlib-LICENSE"
+    },
+    {
+      "name": "libfdt (from dtc, a QEMU subproject)",
+      "license": "BSD-2-Clause OR GPL-2.0-or-later",
+      "url": "https://git.kernel.org/pub/scm/utils/dtc/dtc.git",
+      "file": "licenses/libfdt-BSD-2-Clause"
+    }
+  ]
+}

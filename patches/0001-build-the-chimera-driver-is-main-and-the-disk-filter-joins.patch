@@ -1,0 +1,48 @@
+build: the Chimera driver is main(), and the disk filter and the sandbox's system calls join the build
+
+diff --git a/block/meson.build b/block/meson.build
+index bc419aeb..655b5e9a 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -43,6 +43,9 @@ block_ss.add(files(
+ 
+ system_ss.add(when: 'CONFIG_TCG', if_true: files('blkreplay.c'))
+ system_ss.add(files('block-ram-registrar.c'))
++# CHIMERA: the core's disk filter. system_ss, not block_ss: the linker drops
++# block_ss objects nothing refers to, and block_init would never run.
++system_ss.add(files('chimera-disk.c'))
+ 
+ if get_option('qcow1').allowed()
+   block_ss.add(files('qcow.c'))
+diff --git a/meson.build b/meson.build
+index 38bb8b46..9e8b28ea 100644
+--- a/meson.build
++++ b/meson.build
+@@ -4415,14 +4415,14 @@ foreach target : target_dirs
+     execs = [{
+       'name': 'qemu-system-' + target_name,
+       'win_subsystem': 'console',
+-      'sources': [main_rs, files('system/main.c')],
++      'sources': [main_rs, files('system/chimera-driver.c')], # CHIMERA: the core's main()
+       'dependencies': [sdl, target_stubs],
+     }]
+     if host_os == 'windows' and (sdl.found() or gtk.found())
+       execs += [{
+         'name': 'qemu-system-' + target_name + 'w',
+         'win_subsystem': 'windows',
+-        'sources': [main_rs, files('system/main.c')],
++        'sources': [main_rs, files('system/chimera-driver.c')], # CHIMERA: the core's main()
+         'dependencies': [sdl, target_stubs],
+       }]
+     endif
+diff --git a/system/meson.build b/system/meson.build
+index cd3193d1..23d6f9c5 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -1,3 +1,6 @@
++# CHIMERA: the sandbox's stand-ins for the system calls it does not have;
++# the whole file is empty outside the guest build
++system_ss.add(files('chimera-guest-syscalls.c'))
+ system_ss.add(files(
+   'vl.c',
+ ), sdl, libpmem, libdaxctl)

@@ -1,0 +1,22 @@
+{
+  "_comment": "This file lists the kinds of file a PC project can hold. Chimera's New Project window is built from it. A project is a hard disk image, a CD image, or both: a disk to install onto and the CD to install from, for example. The machine never writes either file; what the guest writes to its hard disk is kept in the machine's memory and saved with every savestate.",
+  "slots": [
+    {
+      "id": "hdd",
+      "title": "slot.hdd",
+      "min": 0,
+      "max": 1,
+      "formats": ["img", "raw", "hdd", "qcow2"],
+      "help": "slot.hdd.help"
+    },
+    {
+      "id": "cdrom",
+      "title": "slot.cdrom",
+      "min": 0,
+      "max": 1,
+      "formats": ["iso"],
+      "help": "slot.cdrom.help"
+    }
+  ],
+  "atLeastOneOf": [["hdd", "cdrom"]]
+}

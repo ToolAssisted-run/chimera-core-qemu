@@ -1,0 +1,134 @@
+#!/bin/bash
+# The frontend's test script: the package through Chimera itself, on the
+# boot-sector test disk the core's test script builds (tests/boot), so it
+# needs no other content and runs in CI.
+#
+#   waterbox/tests/run-frontend.sh --chimera-root <chimera> [-m <miniBox>]
+#
+# Needs: the package installed in <chimera>/build/Cores (build-package.sh -r),
+# Chimera built with its window (tools/ci-chimera.sh), build/run-wbx and
+# build/core.wbx, nasm.
+#
+#   engine:movie    a project made with chimera-run --new-project from the
+#                   disk and a movie typing two keys and moving the mouse,
+#                   played by chimera-run: System RAM at the end is run-wbx's
+#                   with the same input
+#   window:boot     the same project without its movie opened in Chimera's
+#                   window (--headless) and run by a Lua script: the first
+#                   MiB of System RAM is run-wbx's with no input
+#   keybinds        Chimera's window adopts the package's default bindings
+#                   (check-keybinds.py, from the DOSBox-X core)
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+wb="$(cd "$here/.." && pwd)"
+root="$(cd "$wb/.." && pwd)"
+chimera_root="" mb=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--chimera-root) chimera_root="$2"; shift ;;
+		-m) mb="$2"; shift ;;
+		*) echo "unknown argument $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+[ -n "$chimera_root" ] && [ -d "$chimera_root" ] || { echo "pass --chimera-root <chimera checkout>" >&2; exit 2; }
+chimera_root="$(cd "$chimera_root" && pwd)"
+mb="${mb:-$chimera_root/extern/chimera-common-minibox}"
+package="$chimera_root/build/Cores/qemu.chimeraCore"
+crun="$chimera_root/build/dll/chimera-run"
+chimera_exe="$chimera_root/build/meson-linux/source/ui/chimera"
+runwbx="$root/build/run-wbx"
+wbx="$root/build/core.wbx"
+for f in "$package" "$crun" "$chimera_exe" "$runwbx" "$wbx"; do
+	[ -e "$f" ] || { echo "missing $f" >&2; exit 2; }
+done
+
+work="$root/build/frontend"
+rm -rf "$work"; mkdir -p "$work"
+export ALSOFT_DRIVERS=null CHIMERA_CORES_DIR="$chimera_root/build/Cores" CHIMERA_QT_CACHE="$work/qt-cache" \
+	CHIMERA_QT_RECOVERY="$work/qt-recovery" CHIMERA_QT_HASHES="$work/qt-file-hashes.txt" \
+	CHIMERA_QT_CHIMERA_SETTINGS="$work/no-chimera-config.ini"
+ok=0 failed=0
+report() { printf "%-14s %-5s %s\n" "$1" "$2" "$3"; case "$2" in PASS) ok=$((ok + 1)) ;; *) failed=$((failed + 1)) ;; esac; }
+
+nasm -f bin -o "$work/boot.bin" "$root/tests/boot/inputtest.asm" || exit 2
+python3 -c "b=open('$work/boot.bin','rb').read(); open('$work/inputtest.img','wb').write(b+bytes(1048576-len(b)))"
+frames=240
+
+# the input, in run-wbx's form and as a movie of the package's controls: a
+# line a frame, |<axes>,<buttons>| with '.' for a button not held
+python3 - "$wb/waterbox.config" "$work" "$frames" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1])); work = sys.argv[2]; frames = int(sys.argv[3])
+inp = cfg["input"]; buttons = inp["buttons"]; mn = inp["mnemonics"]
+A, ENTER = buttons.index("Key A"), buttons.index("Key Enter")
+held = {A: range(30, 33), ENTER: range(60, 63)}
+ax = lambda f, i: (10 if 90 <= f < 100 else 0) if i == 0 else (-5 if 100 <= f < 110 else 0)
+with open(f"{work}/input.txt", "w") as t:
+    t.write(f"30 b{A}=1\n33 b{A}=0\n60 b{ENTER}=1\n63 b{ENTER}=0\n90 a0=10\n100 a0=0\n100 a1=-5\n110 a1=0\n")
+with open(f"{work}/movie.txt", "w") as m:
+    for f in range(frames):
+        cells = "".join(mn[name] if i in held and f in held[i] else "." for i, name in enumerate(buttons))
+        m.write("|" + "".join("%5d," % ax(f, i) for i in range(len(inp["axes"]))) + cells + "|\n")
+PY
+
+firmware="bios-256k.bin vgabios-stdvga.bin vgabios-cirrus.bin vgabios-bochs-display.bin"
+box() { # box <tag> [input]: run-wbx as the project mounts it
+	local args=()
+	for f in $firmware; do args+=(--mount "/$f=$root/extern/qemu/pc-bios/$f"); done
+	printf '{"hdd": ["inputtest.img"]}\n' > "$work/slots"
+	"$runwbx" "$wbx" "${args[@]}" --mount slots="$work/slots" --mount inputtest.img="$work/inputtest.img" \
+		--frames "$frames" --ram-out "$work/$1.box.ram" ${2:+--input "$2"} > "$work/$1.box.log" 2>&1
+}
+
+# ---- engine:movie ------------------------------------------------------------
+mkdir -p "$work/project"
+cp "$work/inputtest.img" "$work/project/"
+if ! "$crun" --new-project "$work/project/movie.chimeraProject" "$package" "$work/project/inputtest.img" \
+	"$work/movie.txt" > "$work/new-project.log" 2>&1; then
+	report engine:movie FAIL "no project made ($work/new-project.log)"
+else
+	box movie "$work/input.txt"
+	timeout 900 "$crun" --project "$work/project/movie.chimeraProject" "$package" --frames "$frames" \
+		--dump "System RAM=$work/movie.engine.ram" > "$work/movie.engine.log" 2>&1
+	if [ ! -s "$work/movie.engine.ram" ]; then
+		report engine:movie FAIL "chimera-run wrote no RAM ($work/movie.engine.log)"
+	elif cmp -s "$work/movie.engine.ram" "$work/movie.box.ram"; then
+		report engine:movie PASS "$frames frames of a movie typing A and Enter and moving the mouse: System RAM is run-wbx's"
+	else
+		report engine:movie FAIL "System RAM differs from run-wbx's ($work/movie.engine.ram)"
+	fi
+fi
+
+# ---- window:boot and keybinds -------------------------------------------------
+mkdir -p "$work/plain"
+cp "$work/inputtest.img" "$work/plain/"
+"$crun" --new-project "$work/plain/plain.chimeraProject" "$package" "$work/plain/inputtest.img" > "$work/plain/make.log" 2>&1
+box plain ""
+cat > "$work/job.txt" <<EOF
+frames=$frames
+out=$work/plain.window.ram
+meta=$work/plain.window.meta
+binds=$work/plain.window.binds
+EOF
+( cd "$chimera_root" && CHIMERA_QEMU_JOB="$work/job.txt" timeout 900 "$chimera_exe" --headless \
+	"--lua=$here/frontend.lua" "--project=$work/plain/plain.chimeraProject" ) > "$work/plain.window.log" 2>&1
+if ! grep -q '^status=OK' "$work/plain.window.meta" 2>/dev/null; then
+	report window:boot FAIL "the Lua script did not finish ($work/plain.window.log)"
+	report keybinds FAIL "not reached"
+else
+	if head -c 1048576 "$work/plain.box.ram" | cmp -s - "$work/plain.window.ram"; then
+		report window:boot PASS "Chimera's window ran $frames frames: the first MiB of System RAM is run-wbx's"
+	else
+		report window:boot FAIL "the first MiB of System RAM differs from run-wbx's"
+	fi
+	if python3 "$here/check-keybinds.py" "$work/plain.window.binds" "$wb/default_keybinds.json" \
+		"PC Keyboard and Mouse" > "$work/keybinds.txt" 2>&1; then
+		report keybinds PASS "the window's bindings are default_keybinds.json's: $(tail -1 "$work/keybinds.txt")"
+	else
+		report keybinds FAIL "$(head -1 "$work/keybinds.txt")"
+	fi
+fi
+
+echo "frontend: $ok passed, $failed failed"
+[ "$failed" -eq 0 ]

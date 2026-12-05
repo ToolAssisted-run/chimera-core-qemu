@@ -1,0 +1,137 @@
+name: chimera waterbox core
+
+# The core as Chimera ships it: a sandboxed core.wbx package.
+#
+# The test content is the core's own: the test script assembles a boot sector
+# (tests/boot/inputtest.asm) into a hard disk image, and every leg on it runs
+# here - native against native, native against the sandbox, the keyboard and
+# the mouse, savestates around every frame and across processes, and the
+# package through chimera-run and Chimera's window. What a runner cannot run
+# are the legs on real systems (a FreeDOS CD, a small Linux CD): they need a
+# disc outside the repository and say SKIP; docs/PLAN.md records when they
+# last ran and what they said.
+#
+# x86-64 only: the core has not been built for aarch64 yet.
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+  schedule:
+    # 04:00 UTC. A nightly is published only when main moved since the last one.
+    - cron: '0 4 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CHIMERA_REF: main
+
+jobs:
+
+  gate:
+    name: "core gate and frontend gate (x86_64)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+
+      - name: Check out Chimera
+        uses: actions/checkout@v6
+        with:
+          repository: ToolAssisted-run/chimera
+          ref: ${{ env.CHIMERA_REF }}
+          path: chimera-checkout
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build build-essential cmake pkg-config \
+            python3 python3-venv bison flex curl nasm libglib2.0-dev libpixman-1-dev \
+            libgl1-mesa-dev libx11-dev libxext-dev libasound2-dev
+
+      - name: Cache Qt
+        uses: actions/cache@v4
+        with:
+          path: ~/qt
+          key: qt-6.12.0-linux-x86_64-aqt-3.3.0
+
+      - name: Build Chimera (the engine, chimera-run and the window)
+        run: chimera-checkout/tools/ci-chimera.sh "$HOME/qt"
+
+      - name: Cache the guest toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            chimera-checkout/extern/chimera-common-minibox/build/meson-linux
+            chimera-checkout/extern/chimera-common-minibox/build/meson-cpp
+          key: guest-cpp-${{ runner.os }}-x86_64-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/.git') }}-${{ hashFiles('chimera-checkout/extern/chimera-common-minibox/meson.build') }}
+
+      - name: Build miniBox (host + C++ guest toolchain)
+        run: |
+          mb="$PWD/chimera-checkout/extern/chimera-common-minibox"
+          [ -f "$mb/build/meson-linux/build.ninja" ] || meson setup "$mb/build/meson-linux" "$mb"
+          meson compile -C "$mb/build/meson-linux"
+          [ -f "$mb/build/meson-cpp/build.ninja" ] || meson setup "$mb/build/meson-cpp" "$mb" -Dguest_cpp=true
+          meson compile -C "$mb/build/meson-cpp"
+
+      - name: Build the native reference
+        run: |
+          sh waterbox/setup-native.sh -m "$PWD/chimera-checkout/extern/chimera-common-minibox"
+          ninja -C build/qemu-native qemu-system-x86_64
+
+      - name: Build and install the package
+        # The commit is the core's version: this build is the one that
+        # publishes the artifact. A package built by hand stamps "+local".
+        env:
+          CORE_VERSION: ${{ github.sha }}
+        run: ./waterbox/build-package.sh -m "$PWD/chimera-checkout/extern/chimera-common-minibox" -r "$PWD/chimera-checkout"
+
+      - name: Core gate
+        run: ./waterbox/run-gate.sh -m "$PWD/chimera-checkout/extern/chimera-common-minibox"
+
+      - name: Frontend gate
+        run: ./waterbox/tests/run-frontend.sh --chimera-root "$PWD/chimera-checkout"
+
+      - name: Chimera's contract tests on the package
+        env:
+          CHIMERA_CORES_DIR: ${{ github.workspace }}/chimera-checkout/build/Cores
+        run: chimera-checkout/build/meson-linux/source/ui/test-packages
+
+      - name: Publish the core package
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-${{ github.sha }}-x86_64
+          path: chimera-checkout/build/Cores/qemu.chimeraCore
+          if-no-files-found: error
+
+      - name: Upload the gates' work on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-work
+          path: |
+            build/gate/
+            build/frontend/
+
+  publish:
+    # What the gates passed, published as this core's own release (Chimera's
+    # tools/publish-core.sh through its reusable workflow). A push publishes
+    # nothing; the daily schedule makes a nightly when main moved.
+    name: publish
+    needs: [ gate ]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    uses: ToolAssisted-run/chimera/.github/workflows/publish-core.yml@main
+    with:
+      core-id: qemu
+      artifact: qemu-${{ github.sha }}
+      package: qemu.chimeraCore
+      arches: x86_64

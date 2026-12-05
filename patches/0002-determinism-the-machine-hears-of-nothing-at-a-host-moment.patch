@@ -1,0 +1,375 @@
+determinism: disk completions, the soft reset, warps and the state stream follow the machine's clock
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index b1b6c005..c61d1c25 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -309,6 +309,29 @@ void icount_start_warp_timer(void)
+             return;
+         }
+ 
++#ifdef CHIMERA_CORE
++        /* CHIMERA: a processor that is merely STOPPED counts as idle above,
++         * and right after vm_start there is a moment before its thread
++         * clears stopped. A warp there spends the frame as bias instead of
++         * instructions, at a moment the host's scheduler picks. Only a guest
++         * that executed HLT, with nothing pending and not being stopped, may
++         * warp. (xemu core) */
++        {
++            CPUState *warp_cpu;
++            CPU_FOREACH(warp_cpu) {
++                if (!warp_cpu->halted || cpu_has_work(warp_cpu)) {
++                    return;
++                }
++                /* nor while the processor is being stopped at a frame's
++                 * end: the main loop would warp the stopped machine on to
++                 * the next deadline at a moment the host chooses */
++                if (warp_cpu->stop || warp_cpu->stopped) {
++                    return;
++                }
++            }
++        }
++#endif
++
+         if (qtest_enabled()) {
+             /* When testing, qtest commands advance icount.  */
+             return;
+diff --git a/block/block-backend.c b/block/block-backend.c
+index ab837fac..34f19c19 100644
+--- a/block/block-backend.c
++++ b/block/block-backend.c
+@@ -26,6 +26,10 @@
+ #include "qemu/main-loop.h"
+ #include "qemu/option.h"
+ #include "trace.h"
++#ifdef CHIMERA_CORE
++#include "qemu/timer.h"
++#include "system/runstate.h"
++#endif
+ #include "migration/misc.h"
+ 
+ /* Number of coroutines to reserve per attached device model */
+@@ -1575,18 +1579,103 @@ typedef struct BlkAioEmAIOCB {
+     BlkRwCo rwco;
+     int64_t bytes;
+     bool has_returned;
++#ifdef CHIMERA_CORE
++    QEMUTimer *chimera_timer;
++    QTAILQ_ENTRY(BlkAioEmAIOCB) chimera_next;
++#endif
+ } BlkAioEmAIOCB;
+ 
++static void blk_aio_complete_now(BlkAioEmAIOCB *acb)
++{
++    acb->common.cb(acb->common.opaque, acb->rwco.ret);
++    blk_dec_in_flight(acb->rwco.blk);
++    qemu_aio_unref(acb);
++}
++
++#ifdef CHIMERA_CORE
++/*
++ * CHIMERA: when a disk request completes, as the device sees it.
++ *
++ * The data is read or written in the request itself (file-posix.c runs it in
++ * place), so a request is done the moment it is made. Upstream then hands
++ * the completion to a bottom half, which the main loop runs at a host
++ * moment; here it is handed to a timer on the machine's clock, which fires
++ * chimera_blk_latency_ns of machine time after the request was made (0: as
++ * soon as the instruction that made it is done). The timer is one of the
++ * main loop's, which the processor's own thread runs at its deadline under
++ * icount, so the device hears of it at the same instruction in every run and
++ * in both builds.
++ *
++ * A drain (a device waiting for its requests, a stop) and a cancel do not
++ * wait for the machine's clock, which does not move while they wait: they
++ * deliver what is pending at once.
++ */
++int64_t chimera_blk_latency_ns;
++static QTAILQ_HEAD(, BlkAioEmAIOCB) chimera_pending =
++    QTAILQ_HEAD_INITIALIZER(chimera_pending);
++
++static void chimera_blk_deliver(void *opaque)
++{
++    BlkAioEmAIOCB *acb = opaque;
++    timer_free(acb->chimera_timer);
++    acb->chimera_timer = NULL;
++    QTAILQ_REMOVE(&chimera_pending, acb, chimera_next);
++    blk_aio_complete_now(acb);
++}
++
++static void blk_aio_complete_bh(void *opaque);
++
++static void chimera_blk_defer(BlkAioEmAIOCB *acb)
++{
++    if (!runstate_is_running()) {
++        /* the machine is stopped and sees no time pass: upstream's way */
++        replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
++                                         blk_aio_complete_bh, acb);
++        return;
++    }
++    acb->chimera_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, chimera_blk_deliver, acb);
++    QTAILQ_INSERT_TAIL(&chimera_pending, acb, chimera_next);
++    timer_mod_ns(acb->chimera_timer,
++                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + chimera_blk_latency_ns);
++}
++
++/* everything pending for one backend (NULL: for all), in the order made */
++static void chimera_blk_deliver_all(BlockBackend *blk)
++{
++    BlkAioEmAIOCB *acb, *next;
++    QTAILQ_FOREACH_SAFE(acb, &chimera_pending, chimera_next, next) {
++        if (blk == NULL || acb->rwco.blk == blk) {
++            timer_del(acb->chimera_timer);
++            chimera_blk_deliver(acb);
++        }
++    }
++}
++
++static void chimera_blk_cancel_async(BlockAIOCB *base)
++{
++    BlkAioEmAIOCB *acb = container_of(base, BlkAioEmAIOCB, common);
++    if (acb->chimera_timer) {
++        timer_del(acb->chimera_timer);
++        chimera_blk_deliver(acb);
++    }
++}
++#endif
++
+ static const AIOCBInfo blk_aio_em_aiocb_info = {
+     .aiocb_size         = sizeof(BlkAioEmAIOCB),
++#ifdef CHIMERA_CORE
++    .cancel_async       = chimera_blk_cancel_async,
++#endif
+ };
+ 
+ static void blk_aio_complete(BlkAioEmAIOCB *acb)
+ {
+     if (acb->has_returned) {
+-        acb->common.cb(acb->common.opaque, acb->rwco.ret);
+-        blk_dec_in_flight(acb->rwco.blk);
+-        qemu_aio_unref(acb);
++#ifdef CHIMERA_CORE
++        chimera_blk_defer(acb);
++#else
++        blk_aio_complete_now(acb);
++#endif
+     }
+ }
+ 
+@@ -1594,7 +1683,11 @@ static void blk_aio_complete_bh(void *opaque)
+ {
+     BlkAioEmAIOCB *acb = opaque;
+     assert(acb->has_returned);
++#ifdef CHIMERA_CORE
++    blk_aio_complete_now(acb);   /* already deferred, or stopped */
++#else
+     blk_aio_complete(acb);
++#endif
+ }
+ 
+ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+@@ -1623,8 +1716,12 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+ 
+     acb->has_returned = true;
+     if (acb->rwco.ret != NOT_DONE) {
++#ifdef CHIMERA_CORE
++        chimera_blk_defer(acb);
++#else
+         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
+                                          blk_aio_complete_bh, acb);
++#endif
+     }
+ 
+     return &acb->common;
+@@ -1930,8 +2027,12 @@ BlockAIOCB *blk_aio_zone_report(BlockBackend *blk, int64_t offset,
+ 
+     acb->has_returned = true;
+     if (acb->rwco.ret != NOT_DONE) {
++#ifdef CHIMERA_CORE
++        chimera_blk_defer(acb);
++#else
+         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
+                                          blk_aio_complete_bh, acb);
++#endif
+     }
+ 
+     return &acb->common;
+@@ -1971,8 +2072,12 @@ BlockAIOCB *blk_aio_zone_mgmt(BlockBackend *blk, BlockZoneOp op,
+ 
+     acb->has_returned = true;
+     if (acb->rwco.ret != NOT_DONE) {
++#ifdef CHIMERA_CORE
++        chimera_blk_defer(acb);
++#else
+         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
+                                          blk_aio_complete_bh, acb);
++#endif
+     }
+ 
+     return &acb->common;
+@@ -2010,8 +2115,12 @@ BlockAIOCB *blk_aio_zone_append(BlockBackend *blk, int64_t *offset,
+     aio_co_enter(qemu_get_current_aio_context(), co);
+     acb->has_returned = true;
+     if (acb->rwco.ret != NOT_DONE) {
++#ifdef CHIMERA_CORE
++        chimera_blk_defer(acb);
++#else
+         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
+                                          blk_aio_complete_bh, acb);
++#endif
+     }
+ 
+     return &acb->common;
+@@ -2761,6 +2870,10 @@ static void blk_root_drained_begin(BdrvChild *child)
+     BlockBackend *blk = child->opaque;
+     ThrottleGroupMember *tgm = &blk->public.throttle_group_member;
+ 
++#ifdef CHIMERA_CORE
++    chimera_blk_deliver_all(blk);
++#endif
++
+     if (qatomic_fetch_inc(&blk->quiesce_counter) == 0) {
+         if (blk->dev_ops && blk->dev_ops->drained_begin) {
+             blk->dev_ops->drained_begin(blk->dev_opaque);
+diff --git a/block/file-posix.c b/block/file-posix.c
+index 90c086f1..258ac0da 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -2520,7 +2520,15 @@ out:
+ 
+ static int coroutine_fn raw_thread_pool_submit(ThreadPoolFunc func, void *arg)
+ {
++#ifdef CHIMERA_CORE
++    /* CHIMERA: the read or write is done here, in the request, and not on a
++     * worker thread: when a worker finishes is the host's business, and the
++     * machine must never see it. The completion reaches the device at a
++     * fixed machine time later (block-backend.c). */
++    return func(arg);
++#else
+     return thread_pool_submit_co(func, arg);
++#endif
+ }
+ 
+ /*
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index befbab94..09789043 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -2377,8 +2377,16 @@ void ide_ctrl_write(void *opaque, uint32_t addr, uint32_t val)
+             s = &bus->ifs[i];
+             s->status |= BUSY_STAT;
+         }
++#ifdef CHIMERA_CORE
++        /* CHIMERA: the soft reset completes at the write that asked for it.
++         * A bottom half runs when the main loop gets to it, which is a host
++         * moment, and the guest would see BSY for a different number of
++         * instructions in each run. (found by Randomno's QEMU core, MIT) */
++        ide_bus_perform_srst(bus);
++#else
+         replay_bh_schedule_oneshot_event(qemu_get_aio_context(),
+                                          ide_bus_perform_srst, bus);
++#endif
+     }
+ 
+     bus->cmd = val;
+diff --git a/migration/ram.c b/migration/ram.c
+index 8918b2f0..2c153b8b 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -3314,8 +3314,14 @@ static int ram_save_iterate(QEMUFile *f, void *opaque)
+                     uint64_t t1 = (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t0) /
+                         1000000;
+                     if (t1 > MAX_WAIT) {
++#ifndef CHIMERA_CORE
++                        /* CHIMERA: a section cut where the host's clock
++                         * says makes two builds write the same machine as
++                         * different streams (found by Randomno's QEMU
++                         * core, MIT) */
+                         trace_ram_save_iterate_big_wait(t1, i);
+                         break;
++#endif
+                     }
+                 }
+                 i++;
+diff --git a/migration/savevm.c b/migration/savevm.c
+index e1b707dd..0f9cb24d 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -1890,7 +1890,7 @@ void qemu_savevm_state_cleanup(void)
+     }
+ }
+ 
+-static int qemu_savevm_state(QEMUFile *f, Error **errp)
++int qemu_savevm_state(QEMUFile *f, Error **errp)
+ {
+     int ret;
+     MigrationState *ms = migrate_get_current();
+diff --git a/migration/savevm.h b/migration/savevm.h
+index f7dcdd7d..5751138b 100644
+--- a/migration/savevm.h
++++ b/migration/savevm.h
+@@ -43,6 +43,9 @@ void qemu_savevm_send_header(QEMUFile *f);
+ void qemu_savevm_state_header(QEMUFile *f);
+ int qemu_savevm_state_iterate(QEMUFile *f, bool postcopy);
+ void qemu_savevm_state_cleanup(void);
++/* CHIMERA: the whole machine's state stream, to any QEMUFile - what the
++ * core's test scripts compare between two builds */
++int qemu_savevm_state(QEMUFile *f, Error **errp);
+ void qemu_savevm_state_complete_postcopy(QEMUFile *f);
+ bool qemu_savevm_state_complete_precopy(MigrationState *s, Error **errp);
+ void qemu_savevm_query_pending_iter(MigrationState *s, MigPendingData *pending,
+diff --git a/system/cpu-timers.c b/system/cpu-timers.c
+index 9919b462..88fb9e11 100644
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -217,10 +217,30 @@ static const VMStateDescription icount_vmstate_timers = {
+     }
+ };
+ 
++#ifdef CHIMERA_CORE
++static int timers_pre_save(void *opaque)
++{
++    /* CHIMERA: these two offsets are measured against the HOST clock, the
++     * one thing two identical runs never share. Under icount nothing reads
++     * them (the TSC and the virtual clock come from the instruction count),
++     * so they are written as zero and the stream stays comparable. (xemu
++     * core) */
++    TimersState *t = opaque;
++    if (icount_enabled()) {
++        t->cpu_ticks_offset = 0;
++        t->cpu_clock_offset = 0;
++    }
++    return 0;
++}
++#endif
++
+ static const VMStateDescription vmstate_timers = {
+     .name = "timer",
+     .version_id = 2,
+     .minimum_version_id = 1,
++#ifdef CHIMERA_CORE
++    .pre_save = timers_pre_save,
++#endif
+     .fields = (const VMStateField[]) {
+         VMSTATE_INT64(cpu_ticks_offset, TimersState),
+         VMSTATE_UNUSED(8),
+diff --git a/system/runstate.c b/system/runstate.c
+index 3c8693cc..4f26abfd 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -920,6 +920,15 @@ static bool main_loop_should_exit(int *status)
+     return false;
+ }
+ 
++/* CHIMERA: the core's frame loop handles the guest's reset, shutdown and
++ * power requests as qemu_main_loop does, between its own main_loop_wait
++ * calls */
++bool qemu_main_loop_should_exit(int *status);
++bool qemu_main_loop_should_exit(int *status)
++{
++    return main_loop_should_exit(status);
++}
++
+ int qemu_main_loop(void)
+ {
+     int status = EXIT_SUCCESS;

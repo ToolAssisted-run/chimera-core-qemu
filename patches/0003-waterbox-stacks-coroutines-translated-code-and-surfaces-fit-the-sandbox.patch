@@ -1,0 +1,121 @@
+waterbox: stacks say they are stacks, coroutines are smaller, translated code is in no state, surfaces share with no one
+
+diff --git a/include/qemu/coroutine_int.h b/include/qemu/coroutine_int.h
+index 1da14855..64473096 100644
+--- a/include/qemu/coroutine_int.h
++++ b/include/qemu/coroutine_int.h
+@@ -33,7 +33,10 @@
+ extern __thread void *__safestack_unsafe_stack_ptr;
+ #endif
+ 
+-#define COROUTINE_STACK_SIZE (1 << 20)
++/* CHIMERA: 256 KiB, not 1 MiB: every coroutine stack is machine memory the
++ * sandbox describes in each savestate, and a few KiB of each is used
++ * (xemu core) */
++#define COROUTINE_STACK_SIZE (256 << 10)
+ 
+ typedef enum {
+     COROUTINE_YIELD = 1,
+diff --git a/tcg/region.c b/tcg/region.c
+index 1145f350..2151bea6 100644
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -696,6 +696,27 @@ static int alloc_code_gen_buffer(size_t size, int splitwx, Error **errp)
+     ERRP_GUARD();
+     int prot, flags;
+ 
++#ifdef CHIMERA_GUEST
++    /*
++     * CHIMERA: the translated code lives in memory no savestate carries.
++     * Every byte of it is derived from machine memory a state does carry,
++     * and the core flushes it when a state is loaded (StateLoaded in
++     * system/chimera-driver.c). The regions are made RWX below as before.
++     * (xemu core)
++     */
++    if (splitwx <= 0) {
++        extern void *alloc_invisible(size_t);
++        void *buf = alloc_invisible(size);
++        if (buf == NULL) {
++            error_setg(errp, "allocate %zu bytes of invisible memory for the jit buffer", size);
++            return -1;
++        }
++        region.start_aligned = buf;
++        region.total_size = size;
++        return PROT_READ | PROT_WRITE;
++    }
++#endif
++
+     if (splitwx) {
+         prot = alloc_code_gen_buffer_splitwx(size, errp);
+         if (prot >= 0) {
+diff --git a/ui/qemu-pixman.c b/ui/qemu-pixman.c
+index 9dc606f6..3f6c0206 100644
+--- a/ui/qemu-pixman.c
++++ b/ui/qemu-pixman.c
+@@ -278,9 +278,18 @@ qemu_pixman_shareable_alloc(const char *name, size_t size,
+ {
+ #ifdef WIN32
+     return qemu_win32_map_alloc(size, handle, errp);
++#else
++#ifdef CHIMERA_GUEST
++    /* CHIMERA: nothing in the sandbox shares a surface; plain memory serves
++     * (found by Randomno's QEMU core, MIT) */
++    (void)name;
++    (void)errp;
++    *handle = -1;
++    return g_malloc0(size);
+ #else
+     return qemu_memfd_alloc(name, size, 0, handle, errp);
+ #endif
++#endif
+ }
+ 
+ static void
+@@ -294,9 +303,15 @@ qemu_pixman_shareable_free(qemu_pixman_shareable handle,
+     if (err) {
+         error_report_err(err);
+     }
++#else
++#ifdef CHIMERA_GUEST
++    (void)handle;
++    (void)size;
++    g_free(ptr);
+ #else
+     qemu_memfd_free(ptr, size, handle);
+ #endif
++#endif
+ }
+ 
+ static void
+diff --git a/util/oslib-posix.c b/util/oslib-posix.c
+index dc001da6..7f6213c7 100644
+--- a/util/oslib-posix.c
++++ b/util/oslib-posix.c
+@@ -726,6 +726,13 @@ void *qemu_alloc_stack(size_t *sz)
+     *sz += pagesz;
+ 
+     flags = MAP_PRIVATE | MAP_ANONYMOUS;
++#ifdef CHIMERA_GUEST
++    /* CHIMERA: tell the sandbox this mapping is a stack. On Windows the
++     * kernel pushes a fault's record onto the current stack, and a stack the
++     * sandbox watches for writes by protecting it would kill the process.
++     * (xemu core) */
++    flags |= MAP_STACK;
++#endif
+ #if defined(MAP_STACK) && defined(__OpenBSD__)
+     /* Only enable MAP_STACK on OpenBSD. Other OS's such as
+      * Linux/FreeBSD/NetBSD have a flag with the same name
+diff --git a/util/qemu-coroutine.c b/util/qemu-coroutine.c
+index d17135f5..63aa6b83 100644
+--- a/util/qemu-coroutine.c
++++ b/util/qemu-coroutine.c
+@@ -22,7 +22,8 @@
+ #include "qemu/aio.h"
+ 
+ enum {
+-    COROUTINE_POOL_BATCH_MAX_SIZE = 128,
++    /* CHIMERA: 16, not 128 - a pooled coroutine's stack is in every state */
++    COROUTINE_POOL_BATCH_MAX_SIZE = 16,
+ };
+ 
+ /*

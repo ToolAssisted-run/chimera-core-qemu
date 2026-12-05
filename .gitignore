@@ -1,0 +1,5 @@
+/build/
+*.iso
+*.img
+*.qcow2
+*.hdd

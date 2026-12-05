@@ -1,0 +1,203 @@
+#!/bin/sh
+# The core's test script: the native reference against the sandbox, leg by
+# leg, each saying what it compared. Every leg works in its own folder under
+# build/gate, wiped as the leg starts, so no leg can compare another run's
+# leftovers.
+#
+#   waterbox/run-gate.sh -m <miniBox dir> [frames]
+#
+# Needs both builds (build/qemu-native, build/core.wbx) and nasm. The legs on
+# the boot-sector test disk (tests/boot/inputtest.asm, built here) need no
+# other content and run in CI. The legs on a real system need a free one
+# outside the repository and say SKIP without it:
+#   QEMU_DOS_ISO     a FreeDOS live CD (FD14LIVE.iso)
+#   QEMU_LINUX_ISO   a small Linux CD (TinyCore's Core-current.iso)
+#   QEMU_FRAMES_REAL frames for those (default 1800)
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/.." && pwd)"
+mb="${MINIBOX_DIR:-}"
+while getopts "m:" opt; do
+	case "$opt" in
+		m) mb="$OPTARG" ;;
+		*) exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+frames="${1:-240}"
+[ -n "$mb" ] && [ -d "$mb" ] || { echo "run-gate.sh: pass -m <miniBox dir>" >&2; exit 2; }
+mb="$(cd "$mb" && pwd)"
+native="$root/build/qemu-native/qemu-system-x86_64"
+wbx="$root/build/core.wbx"
+runwbx="$root/build/run-wbx"
+gate="$root/build/gate"
+mbh="$mb/build/meson-linux/source/host"
+pass=0 fail=0 skip=0
+PASS() { echo "PASS: $*"; pass=$((pass + 1)); }
+FAIL() { echo "FAIL: $*"; fail=$((fail + 1)); }
+SKIP() { echo "SKIP: $*"; skip=$((skip + 1)); }
+
+[ -x "$native" ] || { echo "no native build at $native" >&2; exit 2; }
+[ -f "$wbx" ] || { echo "no $wbx: run build-package.sh" >&2; exit 2; }
+if [ ! -x "$runwbx" ] || [ "$here/run-wbx.c" -nt "$runwbx" ]; then
+	gcc -O2 -Wall -o "$runwbx" "$here/run-wbx.c" -I "$mb/source/host" \
+		"$mbh/libminiboxhost.so" -Wl,-rpath,"$mbh" || exit 2
+fi
+
+# the index of a button in waterbox.config, the wire format
+button() { python3 -c "import json,sys; print(json.load(open('$here/waterbox.config'))['input']['buttons'].index(sys.argv[1]))" "$1"; }
+
+firmware="bios-256k.bin vgabios-stdvga.bin vgabios-cirrus.bin vgabios-bochs-display.bin"
+
+# prepare <dir> <slot> <file> [settings json]: a folder holding what the
+# sandbox is given, under the names it is given them
+prepare() {
+	rm -rf "$1"; mkdir -p "$1"
+	for f in $firmware; do cp "$root/extern/qemu/pc-bios/$f" "$1/$f"; done
+	ln -s "$3" "$1/$(basename "$3")"
+	printf '{"%s": ["%s"]}\n' "$2" "$(basename "$3")" > "$1/slots"
+	[ -n "${4:-}" ] && printf '%s\n' "$4" > "$1/settings"
+	return 0
+}
+
+# native <dir> <frames> <tag> [input]: the reference, in <dir>, writing <tag>.*
+native_run() {
+	( cd "$1" && env CHIMERA_FRAMES="$2" CHIMERA_FRAMELOG="$3.log" CHIMERA_RAMHASH_EVERY=60 \
+		CHIMERA_VIDEO_OUT="$3.video" CHIMERA_STATE_OUT="$3.state" ${4:+CHIMERA_INPUT=$4} \
+		"$native" > "$3.out" 2>&1 )
+}
+
+# sandbox <dir> <frames> <tag> [input] [extra run-wbx arguments...]
+sandbox_run() {
+	d="$1" n="$2" t="$3" in="${4:-}"
+	shift 4
+	set -- --mount slots="$d/slots" "$@"
+	for f in $firmware; do set -- --mount "/$f=$d/$f" "$@"; done
+	for f in "$d"/*; do
+		case "$(basename "$f")" in slots|settings|*.bin|*.log|*.out|*.video|*.state|*.ram|*.st) ;;
+		*) set -- --mount "$(basename "$f")=$f" "$@" ;; esac
+	done
+	[ -f "$d/settings" ] && set -- --mount settings="$d/settings" "$@"
+	"$runwbx" "$wbx" --frames "$n" --framelog "$d/$t.log" --ramhash-every 60 \
+		--video-out "$d/$t.video" ${in:+--input "$in"} "$@" > "$d/$t.out" 2>&1
+}
+
+frames_ran() { [ -s "$1" ] && [ "$(wc -l < "$1")" -ge "$2" ]; }
+
+# ---- the boot-sector test disk ----------------------------------------------
+mkdir -p "$gate/shared"
+disk="$gate/shared/inputtest.img"
+nasm -f bin -o "$gate/shared/boot.bin" "$root/tests/boot/inputtest.asm" || { echo "nasm failed" >&2; exit 2; }
+python3 -c "b=open('$gate/shared/boot.bin','rb').read(); open('$disk','wb').write(b+bytes(1048576-len(b)))"
+
+A=$(button "Key A"); ENTER=$(button "Key Enter")
+input="$gate/shared/input.txt"
+cat > "$input" <<EOF
+30 b$A=1
+33 b$A=0
+60 b$ENTER=1
+63 b$ENTER=0
+90 a0=10
+100 a0=0
+100 a1=-5
+110 a1=0
+EOF
+
+# 1. two native runs are the same machine
+d="$gate/native"; prepare "$d" hdd "$disk"
+native_run "$d" "$frames" a "$input"; native_run "$d" "$frames" b "$input"
+if ! frames_ran "$d/a.log" "$frames"; then
+	FAIL "native:deterministic - the native run did not run $frames frames ($d/a.out)"
+elif cmp -s "$d/a.log" "$d/b.log" && cmp -s "$d/a.state" "$d/b.state" && cmp -s "$d/a.video" "$d/b.video"; then
+	PASS "native:deterministic - two native runs, $frames frames with input: every frame's picture and machine time, RAM every 60 frames, and QEMU's state stream ($(wc -c < "$d/a.state") bytes) are the same"
+else
+	FAIL "native:deterministic - two native runs differ ($d/a.log, $d/b.log)"
+fi
+
+# 2. the sandbox is the native machine
+sandbox_run "$d" "$frames" w "$input" --state-out "$d/w.state"
+if ! frames_ran "$d/w.log" "$frames"; then
+	FAIL "sandbox - the sandbox did not run $frames frames ($d/w.out)"
+elif cmp -s "$d/a.log" "$d/w.log" && cmp -s "$d/a.state" "$d/w.state" && cmp -s "$d/a.video" "$d/w.video"; then
+	PASS "native == sandbox - every frame's picture and machine time, RAM every 60 frames, and the state stream are the same"
+else
+	FAIL "native == sandbox - they differ ($d/a.log, $d/w.log)"
+fi
+
+# 3. the input reaches the machine: the same run without it is another picture
+d="$gate/input"; prepare "$d" hdd "$disk"
+sandbox_run "$d" "$frames" none ""
+if ! frames_ran "$d/none.log" "$frames"; then
+	FAIL "input - the run without input did not run ($d/none.out)"
+else
+	python3 - "$gate/native/w.video" "$d/none.video" "$gate/native/w.log" "$d/none.log" <<'PY'
+import struct, sys
+def pic(p):
+    b = open(p, "rb").read(); w, h, _ = struct.unpack("<III", b[:12]); return w, h, b[12:]
+w, h, a = pic(sys.argv[1]); _, _, n = pic(sys.argv[2])
+px = lambda b, x, y: b[(y * w + x) * 4:(y * w + x) * 4 + 3]
+# the program draws at 320x200, shown at 640x400: the keys bar is rows 80-99,
+# 8 screen pixels a key; the last key's block is rows 120-159
+keys = sum(1 for x in range(0, w, 8) if px(a, x, 90) == b"\xff\xff\xff")
+nokeys = sum(1 for x in range(0, w, 8) if px(n, x, 90) == b"\xff\xff\xff")
+la = [l.split()[3] for l in open(sys.argv[3])][:30]
+ln = [l.split()[3] for l in open(sys.argv[4])][:30]
+ok = keys == 2 and nokeys == 0 and px(a, 4, 130) != px(n, 4, 130) and a != n and la == ln
+print(f"  keys counted in the picture: {keys} with input, {nokeys} without; frames before the first press the same: {la == ln}")
+sys.exit(0 if ok else 1)
+PY
+	if [ $? -eq 0 ]; then
+		PASS "input - A and Enter typed through the PS/2 keyboard reach the guest (two keys in its bar, the last key's colour), the mouse moves its dot, and the frames before the first press are the run without input"
+	else
+		FAIL "input - the picture does not show the input ($gate/native/w.video, $d/none.video)"
+	fi
+fi
+
+# 4. a savestate saved and loaded around every frame changes nothing
+d="$gate/rerecord"; prepare "$d" hdd "$disk"
+sandbox_run "$d" "$frames" rr "$input" --rerecord
+if ! frames_ran "$d/rr.log" "$frames"; then
+	FAIL "savestate:rerecord - the run did not run ($d/rr.out)"
+elif cmp -s "$d/rr.log" "$gate/native/w.log"; then
+	PASS "savestate:rerecord - saved and loaded around every frame, every frame is the straight run's"
+else
+	FAIL "savestate:rerecord - the run differs from the straight one ($d/rr.log)"
+fi
+
+# 5. a state saved in one process, loaded in another, goes on as the straight run
+d="$gate/session"; prepare "$d" hdd "$disk"
+half=$((frames / 2))
+sandbox_run "$d" "$half" first "$input" --save-at "$half" --state-file "$d/half.st"
+sandbox_run "$d" "$((frames - half))" second "$input" --load "$d/half.st"
+if ! frames_ran "$d/second.log" "$((frames - half))"; then
+	FAIL "savestate:session - the second process did not run ($d/second.out)"
+elif tail -n "$((frames - half))" "$gate/native/w.log" | cmp -s - "$d/second.log"; then
+	PASS "savestate:session - a state saved after frame $half and loaded by another process runs frames $half-$((frames - 1)) as the straight run did"
+else
+	FAIL "savestate:session - the loaded run differs from the straight one ($d/second.log)"
+fi
+
+# ---- free systems, outside the repository -----------------------------------
+real="${QEMU_FRAMES_REAL:-1800}"
+real_leg() { # real_leg <name> <iso> <settings>
+	name="$1" iso="$2"
+	if [ -z "$iso" ] || [ ! -f "$iso" ]; then
+		SKIP "$name - no disc (set QEMU_${name%%:*}_ISO)"
+		return
+	fi
+	d="$gate/$name"; prepare "$d" cdrom "$(cd "$(dirname "$iso")" && pwd)/$(basename "$iso")" "$3"
+	native_run "$d" "$real" a ""
+	sandbox_run "$d" "$real" w "" --state-out "$d/w.state"
+	if ! frames_ran "$d/w.log" "$real" || ! frames_ran "$d/a.log" "$real"; then
+		FAIL "$name - a run did not finish $real frames ($d)"
+	elif cmp -s "$d/a.log" "$d/w.log" && cmp -s "$d/a.state" "$d/w.state"; then
+		PASS "$name - $(basename "$iso"), $real frames: native == sandbox on every frame's picture, RAM every 60 frames and the state stream; $(grep -o '[0-9.]* frames a second' "$d/w.out")"
+	else
+		FAIL "$name - native and sandbox differ ($d/a.log, $d/w.log)"
+	fi
+}
+real_leg DOS:freedos "${QEMU_DOS_ISO:-}" '{"bootOrder": "cdrom-first"}'
+real_leg LINUX:linux "${QEMU_LINUX_ISO:-}" '{"bootOrder": "cdrom-first"}'
+
+echo "gate: $pass passed, $fail failed, $skip skipped"
+[ "$fail" -eq 0 ]
