@@ -90,9 +90,11 @@ the images, and optionally a `settings` file (`{"cpuSpeed": "500"}`):
     python3 <repo>/waterbox/bgra2png.py last.bgra last.png
 
 `chimera-driver.c`'s comment lists every variable (`CHIMERA_INPUT`,
-`CHIMERA_RAM_OUT`, `CHIMERA_STATE_OUT`, `CHIMERA_PRINT_ARGS`, ...). `run-wbx`
-takes the same as options (`--mount name=path`, `--input`, `--framelog`,
-`--rerecord`, `--save-at`, `--load`).
+`CHIMERA_RAM_OUT`, `CHIMERA_STATE_OUT`, `CHIMERA_AUDIO_OUT`,
+`CHIMERA_PRINT_ARGS`, ...). `run-wbx` takes the same as options (`--mount
+name=path`, `--input`, `--framelog`, `--audio-out`, `--rerecord`,
+`--save-at`, `--load`), and two for finding what a load changes:
+`--no-state-loaded` and `--flush-every-frame`.
 
 ## Troubleshooting
 

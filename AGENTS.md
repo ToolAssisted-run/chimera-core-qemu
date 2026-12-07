@@ -18,6 +18,8 @@ The product is one file, `qemu.chimeraCore`. Every step is explained in
   Copied to `extern/qemu/system/` by `apply-patches.sh`.
 - `waterbox/chimera-disk.c` - the disk filter: every write in an overlay in
   the machine's memory. Copied to `extern/qemu/block/`.
+- `waterbox/chimera-opl3.c` and `waterbox/opl3/` (Nuked OPL3) - the OPL3.
+  Copied to `extern/qemu/hw/audio/`.
 - `waterbox/guest-syscalls.c`, `guest-ucontext.c` - the sandbox's stand-ins
   for system calls it does not have, and ucontext for QEMU's coroutines.
 - `waterbox/setup-native.sh`, `setup-guest.sh`, `build-deps.sh`,

@@ -134,10 +134,18 @@ What is new for the PC:
   join the build.
 - `0002` determinism: disk completions, the soft reset, warps, the state
   stream's offsets (xemu) and its wall-clock cut (Randomno's), the frame
-  loop's hook into the reset and shutdown requests.
+  loop's hook into the reset and shutdown requests; since 2026-12-06 also
+  the ISA DMA controller's and the AHCI controller's bottom halves (now
+  timers on the machine's clock), a pending interrupt looked at by the next
+  block (below), and the icount charge the port instructions use.
 - `0003` the sandbox: stacks say they are stacks (`MAP_STACK`, xemu),
   smaller coroutine stacks and pool (xemu), translated code in invisible
   memory (xemu), surfaces allocated without shared memory (Randomno's).
+- `0004` sound: the `none` backend keeps what the machine played, and the
+  OPL3 joins the build.
+- `0005` TCG: a write to a page holding code that misses the code takes no
+  locks and no search (below).
+- `0006` timing: an IN or OUT takes the machine `portAccessNs` (below).
 
 Thread-local variables are not patched away, unlike in the xemu core:
 miniBox now gives a guest with a TLS segment its own `%fs`, so QEMU's
@@ -266,3 +274,159 @@ reaches its shell by frame 3000, which is one reason the default is 128.
   driver for it.
 - **A tool's write to System RAM** goes through the domain's pointer and does
   not invalidate translated code on that page.
+
+## Sound and floppy (2026-12-06)
+
+The owner decided on 2026-12-06 not to publish before the machine has sound
+and a floppy drive, to keep MIT for this repository's own files, and to keep
+250 million instructions a second as the default.
+
+**Sound.** The `sound` setting: a Sound Blaster 16 (port 0x220, IRQ 5, DMA 1
+and 5) with an OPL3 (default), the OPL3 alone (an AdLib card at 0x388), or
+the PC speaker alone; the speaker is there in every case.
+
+- The OPL3 is a device of this repository (`waterbox/chimera-opl3.c`) over
+  Nuked OPL3 1.8 (`waterbox/opl3`, LGPL-2.1-or-later). QEMU's own `adlib`
+  is an OPL2 and renders a whole audio period (10 ms) at a time with all its
+  register writes applied first; this one renders up to the machine's
+  present moment before each write, so a note starts at the sample its write
+  happened at. Its status register's timers run on the machine's clock (80
+  and 320 us steps), which is how DOS programs detect an AdLib card. Its low
+  status bits read 0, as an OPL3's do. Nuked OPL3 uses integer arithmetic
+  only.
+- The sound leaves QEMU through its `none` backend at 44100 Hz stereo, which
+  takes the mix at the machine's pace (QEMU counts the bytes it may take by
+  the virtual clock). Patch 0004 makes it keep them, in a FIFO in machine
+  memory. At each frame's end the driver runs the audio layer once more, so
+  everything up to that instant is mixed, and takes exactly 735 frames (44100
+  / 60); a frame short of them repeats the last one, frames left over wait for
+  the next. It is taken every frame whether anybody asks for it or not,
+  because taking it runs the sound cards' callbacks.
+- **The ISA DMA controller** (`hw/dma/i8257.c`) went on with an unfinished
+  transfer in an idle bottom half, which the main loop runs at a host moment.
+  Patch 0002 makes that a timer 1 ms of machine time later. The Sound
+  Blaster tops its buffer up there; the floppy finishes its transfers in the
+  first run, inside the guest's own I/O instruction.
+- The PC speaker is QEMU's: at every audio period it reads the PIT's channel
+  2 and plays a square wave of that frequency, so a speaker turned on and off
+  faster than 10 ms (sampled sound through the speaker) is not reproduced.
+
+**Floppy.** The `floppy` slot takes up to 16 images; the first is in drive A
+at power-on, and the Floppy Swap button puts the next one in (after the last,
+the first again). Every image is opened once, at power-on, with its own
+overlay, so what the guest wrote to a disk is still there when the disk comes
+back; which disk is in the drive is machine memory, so a load puts the
+state's disk back. The drive's type follows the first image's size (5.25
+inch for 360 KiB and 1.2 MiB, 2.88 MiB for those, otherwise 3.5 inch 1.44
+MiB). `bootOrder` has a new default, `auto`: the floppy when the project has
+one, then the hard disk, then the CD; and a new value, `floppy-first`.
+
+**The AHCI controller** (the Q35's SATA) looked at the next command in a
+bottom half after each command; patch 0002 makes that a timer at the same
+machine instant.
+
+**The test program** is now two stages: the boot sector reads seven more
+sectors through the BIOS (from a floppy: by DMA) and runs them. Beside what
+it drew before, it plays the speaker (440 Hz, on 9 ticks of every 32), a
+note on the OPL3 (on 12 ticks of 32) and a square wave on the Sound Blaster
+16 (8-bit auto-init DMA at 22050 Hz), and after R it reads the boot drive's
+first sector again and shows its first byte as a colour. New legs:
+
+- `sound`: every frame has 735 stereo frames; the speaker, the OPL3 and the
+  Sound Blaster are each heard; the three `sound` settings give three
+  different streams; native == sandbox. (Legs 1, 2 and both savestate legs
+  compare every frame's sound too: it is in the frame log.)
+- `floppy`: the program boots from a 1.44 MiB floppy, native == sandbox;
+  with Floppy Swap pressed at frame 150 and R at 180 it shows the second
+  floppy's first byte (yellow, 0x2C), without the swap its own (0xFA, black
+  in the VGA's palette), and the frames before the swap are the same.
+
+**The test program polls** since 2026-12-06: between drawings it waits for
+the BIOS's next tick in a busy loop, reading the DMA controller's position on
+channel 1 into a checksum in memory, and it counts the Sound Blaster's
+interrupts. A program that halts gave every leg a pass with the ISA DMA
+controller put back on upstream's idle bottom half: the bottom half ran while
+the processor was halted, where nothing could see when. With the polling
+program the same broken build failed `native:deterministic` and `native ==
+sandbox` (RAM from frame 60), and the build as committed passes.
+
+## A pending interrupt waited for the next exit (2026-12-06)
+
+With the polling program, `savestate:rerecord` failed: a state saved and
+loaded around every frame left two bytes of RAM (the DMA checksum) unlike
+the straight run's from frame 90, the first frame the mouse moved. Tracing
+the interrupts showed the mouse's IRQ 12, raised at the frame's start, taken
+1 us after the start in the run that had loaded a state and 743 us after it
+in the straight run. Calling only `StateLoaded` before every frame, with no
+load (`run-wbx --flush-every-frame`), did the same as the loads; loading
+without `StateLoaded` (`--no-state-loaded`) did not. So it was the
+translated code being thrown away.
+
+The cause is in QEMU's `cpu_handle_interrupt`: x86 takes one request a call
+(here an APIC poll, then the PIC's interrupt), and clears the exit flag
+first. What is left pending is seen only when execution comes back to that
+function, which chained blocks never do: with warm translated code the
+interrupt waited for the next deadline, with freshly translated code it was
+seen after the first block. Patch 0002 sets the exit flag again when a
+request is still pending after one was taken, so the next block looks.
+After it, rerecord and session pass; before it, the leg failed (that is its
+negative control).
+
+## The time a port access takes (2026-12-06)
+
+With the polling program the machine ran at 0.9 frames a second, natively
+and in the sandbox: under icount an IN or OUT ends its block, takes the big
+lock and costs about a microsecond of the host's time, while it costs the
+machine one instruction's time (4 ns at 250 MIPS), so a loop reading a port
+ran about a million times a frame. A real PC's ISA bus takes about 1 us for
+each. The `portAccessNs` setting (default 1000) charges an IN or OUT that
+much machine time, taken from the processor's budget so the clock never
+passes the next deadline (patch 0006). The polling program then runs at 60
+to 67 frames a second, and a loop reading the VGA's retrace bit runs as
+often as on a PC. It is part of the machine: 0 is upstream's behaviour.
+
+## TCG's written code pages (2026-12-06)
+
+Stack samples of FreeDOS booting were in `notdirty_write` ->
+`tb_invalidate_phys_range_fast`, `page_collection_lock` and `q_tree_lookup`.
+Every write to a 4 KiB page that holds translated code goes through that
+path, and before looking at whether it touched code, QEMU took the page
+locks (building a tree of pages for it) and searched every translated block
+for the one running (`tcg_tb_lookup`). DOS keeps data beside code, so most
+such writes touch no code. Patch 0005 checks the page's blocks for an
+overlap first, without the locks (with one processor thread nothing else
+changes them), and looks up the running block only when a write does hit
+code.
+
+FreeDOS's live CD, 4800 frames in the sandbox, frames a second, on
+jaffanator01 with nothing else on the heavy slots (`heavy-alone.sh`), all
+with the sound card on:
+
+| | menu loading (0-599) | memdisk boot (3000-3599) | `D:\>` prompt (3600-4799) | 4800 frames |
+|---|---|---|---|---|
+| without patch 0005 | 63.7 | 7.0 | 8.2, 7.9 | 258 s |
+| with patch 0005 | 109.2 | 7.8 | 16.6, 15.3 | 172 s |
+| with 0005, `portAccessNs` 0 | 88.4 | 8.9 | 20.3, 20.0 | 147 s |
+
+(2026-12-05, before the port cost and patch 0005, without sound: 26.6, 3.4,
+4.6.) The idle prompt doubles; the boot gains a little: what is left there
+is code really being rewritten and translated again. The port cost makes
+FreeDOS's own prompt a little slower (its idle loop reads few ports, and
+the boot ends at a different moment) and the polling program 70 times
+faster; it stays at 1000 because that is what the hardware did.
+
+## Windows 98 and Windows XP, tried (2026-12-07)
+
+Issue 728's requester wants SMBX-38A on Windows XP and SMBX2 on Windows 7.
+Two data points from the owner's local discs (never in the repository), in
+the sandbox at 250 MIPS, Cirrus card, Sound Blaster 16:
+
+- **Windows 98 SE** from an installed 2 GB disk image made under DOSBox-X:
+  at its desktop (a dialog about the clock) within 3600 frames; 36 frames a
+  second over the 3600 (26 in the first 600, about 40 after). Not compared
+  with the native build.
+- **Windows XP Home SP3**, the setup CD, 512 MiB: setup's text mode loads its
+  drivers from the CD in the first 600 frames (5.8 frames a second) and shows
+  its welcome screen; 50, 44, 30, 37, 37 frames a second over the next 3000
+  (waiting at the screen). Setup was not taken further. No Windows 7 disc is
+  here.

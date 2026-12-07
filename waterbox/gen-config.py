@@ -16,7 +16,7 @@ table = src[src.index("static const ChimeraKey chimera_keys[] = {"):]
 table = table[:table.index("};")]
 keys = re.findall(r'\{ "(Key [A-Za-z0-9]+)", KEY_[A-Z0-9_]+ \}', table)
 assert len(keys) == len(set(keys)) and len(keys) > 90, len(keys)
-buttons = keys + ["Mouse Left", "Mouse Right", "Mouse Middle", "Reset", "Power"]
+buttons = keys + ["Mouse Left", "Mouse Right", "Mouse Middle", "Reset", "Power", "Floppy Swap"]
 
 # What Chimera's key configuration calls each key (its key_codes.inc), for the
 # default bindings; a key left out here is unbound by default.
@@ -91,7 +91,7 @@ for k in keys:
     binds[k] = host.get(n, "")
 for b, m, h, bind in (("Mouse Left", "l", "MLeft", "WMouse L"), ("Mouse Right", "r", "MRight", "WMouse R"),
                       ("Mouse Middle", "m", "MMid", "WMouse M"), ("Reset", "R", "Reset", ""),
-                      ("Power", "O", "Power", "")):
+                      ("Power", "O", "Power", ""), ("Floppy Swap", "F", "FdSwap", "")):
     mnemonics[b], headers[b], binds[b] = m, h, bind
 
 S = "It is part of the machine, so a movie needs the same value."
@@ -114,13 +114,13 @@ config = {
         "getBgra": "GetVideoBgra",
     },
     "audio": {
-        "_comment": "no sound card yet: 735 pairs of silence a frame (44100 / 60), so a recording keeps time",
+        "_comment": "the mix of the PC speaker, the Sound Blaster 16 and the OPL3, 735 stereo frames a frame (44100 / 60) taken at the frame's end",
         "rate": 44100, "samplesPerFrame": 735, "channels": 2, "get": "GetAudio",
     },
-    "extensions": {".iso": "PC", ".img": "PC", ".qcow2": "PC", ".hdd": "PC", ".raw": "PC"},
+    "extensions": {".iso": "PC", ".img": "PC", ".qcow2": "PC", ".hdd": "PC", ".raw": "PC", ".ima": "PC", ".flp": "PC", ".vfd": "PC"},
     "input": {
         "name": "PC Keyboard and Mouse",
-        "_comment": "The order is the wire format (chimera_keys in waterbox/chimera-driver.c, then the mouse's buttons, Reset and Power); never reorder it. Wider than 64 buttons, so everything comes through SetButton. A key is held while its button is: the driver sends the PS/2 keyboard a press and a release at the frame boundaries where the level changes. The mouse axes are its movement during the frame, in the mouse's own counts.",
+        "_comment": "The order is the wire format (chimera_keys in waterbox/chimera-driver.c, then the mouse's buttons, Reset, Power and Floppy Swap); never reorder it. Wider than 64 buttons, so everything comes through SetButton. A key is held while its button is: the driver sends the PS/2 keyboard a press and a release at the frame boundaries where the level changes. The mouse axes are its movement during the frame, in the mouse's own counts.",
         "buttons": buttons,
         "mnemonics": mnemonics,
         "headers": headers,
@@ -148,10 +148,15 @@ config = {
          "type": "enum", "options": ["std", "cirrus", "bochs-display"], "default": "std", "sync": True,
          "optionLabels": {o: f"setting.vga.{o}" for o in ["std", "cirrus", "bochs-display"]}},
         {"name": "bootOrder", "display": "setting.bootorder", "description": "setting.bootorder.about",
-         "type": "enum", "options": ["hdd-first", "cdrom-first"], "default": "hdd-first", "sync": True,
-         "optionLabels": {o: f"setting.bootorder.{o}" for o in ["hdd-first", "cdrom-first"]}},
+         "type": "enum", "options": ["auto", "hdd-first", "cdrom-first", "floppy-first"], "default": "auto", "sync": True,
+         "optionLabels": {o: f"setting.bootorder.{o}" for o in ["auto", "hdd-first", "cdrom-first", "floppy-first"]}},
+        {"name": "sound", "display": "setting.sound", "description": "setting.sound.about",
+         "type": "enum", "options": ["sb16", "opl3", "speaker"], "default": "sb16", "sync": True,
+         "optionLabels": {o: f"setting.sound.{o}" for o in ["sb16", "opl3", "speaker"]}},
         {"name": "rtcStart", "display": "setting.rtcstart", "description": "setting.rtcstart.about",
          "type": "datetime", "default": 946684800, "sync": True},
+        {"name": "portAccessNs", "display": "setting.portaccessns", "description": "setting.portaccessns.about",
+         "type": "int", "min": 0, "max": 100000, "default": 1000, "sync": True},
         {"name": "diskLatencyUs", "display": "setting.disklatencyus", "description": "setting.disklatencyus.about",
          "type": "int", "min": 0, "max": 100000, "default": 0, "sync": True},
     ],
@@ -162,7 +167,7 @@ with open(os.path.join(here, "waterbox.config"), "w") as f:
     f.write("\n")
 
 keybinds = {
-    "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset and Power are unbound.",
+    "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset, Power and Floppy Swap are unbound.",
     "AllTrollers": {config["input"]["name"]: binds},
     "AllTrollersAnalog": {config["input"]["name"]: {
         "Mouse X": {"Value": "RMouse X", "Mult": 1.0, "Deadzone": 0.0},

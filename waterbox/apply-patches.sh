@@ -22,6 +22,7 @@
 #   chimera-driver.c -> system/                    (main() and the exports)
 #   guest-syscalls.c -> system/chimera-guest-syscalls.c (the sandbox's calls)
 #   chimera-disk.c   -> block/                     (the disk overlay)
+#   chimera-opl3.c, opl3/opl3.[ch] -> hw/audio/    (the OPL3, Nuked OPL3)
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -45,6 +46,8 @@ copy_driver()
 	cp -p "$here/chimera-driver.c" "$tree/system/chimera-driver.c"
 	cp -p "$here/guest-syscalls.c" "$tree/system/chimera-guest-syscalls.c"
 	cp -p "$here/chimera-disk.c" "$tree/block/chimera-disk.c"
+	cp -p "$here/chimera-opl3.c" "$tree/hw/audio/chimera-opl3.c"
+	cp -p "$here/opl3/opl3.c" "$here/opl3/opl3.h" "$tree/hw/audio/"
 	echo "driver sources copied"
 }
 

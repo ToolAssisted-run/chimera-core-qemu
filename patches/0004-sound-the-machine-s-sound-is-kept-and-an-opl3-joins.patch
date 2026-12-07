@@ -1,0 +1,100 @@
+sound: the none backend keeps what the machine played, and an OPL3 joins the build
+
+diff --git a/audio/noaudio.c b/audio/noaudio.c
+index ea6a78c7..0ab9083b 100644
+--- a/audio/noaudio.c
++++ b/audio/noaudio.c
+@@ -46,10 +46,70 @@ typedef struct NoVoiceIn {
+     RateCtl rate;
+ } NoVoiceIn;
+ 
++#ifdef CHIMERA_CORE
++/*
++ * CHIMERA: the machine's sound, for the core. The "none" backend takes the
++ * mixed output at the machine's own pace (audio_rate_get_bytes counts the
++ * machine's time), and here it also keeps it: a FIFO of 16-bit stereo frames
++ * in the audiodev's format (the core asks for 44100 Hz). At each frame's end
++ * the core runs the audio layer once more, so everything up to that instant
++ * is mixed, and takes a fixed number of frames (chimera_audio_pull); a frame
++ * short of them repeats the last one, frames left over wait for the next.
++ * The FIFO and the last frame are machine memory, in every savestate.
++ */
++#define CHIMERA_AUDIO_FIFO 16384
++static int16_t chimera_fifo[CHIMERA_AUDIO_FIFO * 2];
++static uint32_t chimera_fifo_read, chimera_fifo_count;
++static int16_t chimera_last[2];
++static AudioMixengBackend *chimera_be;
++
++void chimera_audio_pull(int16_t *out, int frames);
++void chimera_audio_pull(int16_t *out, int frames)
++{
++    if (chimera_be) {
++        audio_run(chimera_be, "chimera");
++    }
++    for (int i = 0; i < frames; i++) {
++        if (chimera_fifo_count) {
++            chimera_last[0] = chimera_fifo[chimera_fifo_read * 2];
++            chimera_last[1] = chimera_fifo[chimera_fifo_read * 2 + 1];
++            chimera_fifo_read = (chimera_fifo_read + 1) % CHIMERA_AUDIO_FIFO;
++            chimera_fifo_count--;
++        }
++        out[i * 2] = chimera_last[0];
++        out[i * 2 + 1] = chimera_last[1];
++    }
++}
++
++static void chimera_keep(HWVoiceOut *hw, const void *buf, size_t bytes)
++{
++    if (hw->info.bytes_per_frame != 4 || hw->info.nchannels != 2) {
++        return;   /* not the format the core asked for */
++    }
++    const int16_t *in = buf;
++    for (size_t i = 0; i < bytes / 4; i++) {
++        uint32_t at = (chimera_fifo_read + chimera_fifo_count) % CHIMERA_AUDIO_FIFO;
++        if (chimera_fifo_count == CHIMERA_AUDIO_FIFO) {
++            chimera_fifo_read = (chimera_fifo_read + 1) % CHIMERA_AUDIO_FIFO;
++            chimera_fifo_count--;
++        }
++        chimera_fifo[at * 2] = in[i * 2];
++        chimera_fifo[at * 2 + 1] = in[i * 2 + 1];
++        chimera_fifo_count++;
++    }
++}
++#endif
++
+ static size_t no_write(HWVoiceOut *hw, void *buf, size_t len)
+ {
+     NoVoiceOut *no = (NoVoiceOut *) hw;
++#ifdef CHIMERA_CORE
++    size_t bytes = audio_rate_get_bytes(&no->rate, &hw->info, len);
++    chimera_keep(hw, buf, bytes);
++    return bytes;
++#else
+     return audio_rate_get_bytes(&no->rate, &hw->info, len);
++#endif
+ }
+ 
+ static int no_init_out(HWVoiceOut *hw, struct audsettings *as)
+@@ -59,6 +119,9 @@ static int no_init_out(HWVoiceOut *hw, struct audsettings *as)
+     audio_pcm_init_info (&hw->info, as);
+     hw->samples = 1024;
+     audio_rate_start(&no->rate);
++#ifdef CHIMERA_CORE
++    chimera_be = hw->s;
++#endif
+     return 0;
+ }
+ 
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 2154cbdb..a4a275e5 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -1,6 +1,8 @@
+ system_ss.add(files('model.c'))
+ system_ss.add(when: 'CONFIG_AC97', if_true: files('ac97.c'))
+ system_ss.add(when: 'CONFIG_ADLIB', if_true: files('fmopl.c', 'adlib.c'))
++# CHIMERA: an OPL3 (Nuked OPL3) that renders up to the machine's present moment
++system_ss.add(when: 'CONFIG_ADLIB', if_true: files('chimera-opl3.c', 'opl3.c'))
+ system_ss.add(when: 'CONFIG_ASC', if_true: files('asc.c'))
+ system_ss.add(when: 'CONFIG_CS4231', if_true: files('cs4231.c'))
+ system_ss.add(when: 'CONFIG_CS4231A', if_true: files('cs4231a.c'))

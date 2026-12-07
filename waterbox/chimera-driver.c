@@ -11,7 +11,8 @@
  *   and Chimera calls the exports below.
  *
  * The machine is an x86 PC: one processor on TCG (QEMU's software CPU), a
- * VGA card, a PS/2 keyboard and mouse, an IDE hard disk and CD drive, and
+ * VGA card, a PS/2 keyboard and mouse, an IDE hard disk and CD drive, a
+ * floppy drive, the PC speaker, a Sound Blaster 16 with an OPL3, and
  * SeaBIOS. Its clock is the instruction count (-icount): every instruction
  * costs 2^shift ns of machine time and nothing reads the host's clock, so a
  * frame is a fixed slice of the machine's time, 1/60 s, and the same inputs
@@ -39,6 +40,8 @@
 #include "io/channel-file.h"
 #include "io/channel-buffer.h"
 #include "qapi/error.h"
+#include "qobject/qdict.h"
+#include "block/block-global-state.h"
 #include "qemu-main.h"
 #include "standard-headers/linux/input-event-codes.h"
 
@@ -70,6 +73,14 @@ bool qemu_main_loop_should_exit(int *status);
 /* block/block-backend.c, patch 0002: the machine time between a disk
  * request and its completion reaching the device */
 extern int64_t chimera_blk_latency_ns;
+/* accel/tcg/icount-common.c, patch 0002: the machine time an IN or OUT takes */
+extern int64_t chimera_io_cost_ns;
+/* audio/noaudio.c, patch 0004: what the machine played up to now, a fixed
+ * number of frames of it */
+void chimera_audio_pull(int16_t *out, int frames);
+/* block/qapi-system.c: the floppy drive's medium, changed by the swap button */
+void qmp_blockdev_remove_medium(const char *id, Error **errp);
+void qmp_blockdev_insert_medium(const char *id, const char *node_name, Error **errp);
 
 #ifndef __GLIBC__
 /* The sandbox's musl has no signals and no sigsetjmp. Every QEMU call site
@@ -171,6 +182,7 @@ enum {
     BTN_MOUSE_MIDDLE,
     BTN_RESET,
     BTN_POWER,
+    BTN_FLOPPY_SWAP,
     N_BUTTONS
 };
 /* the mouse's movement this frame, in its own counts */
@@ -183,6 +195,33 @@ enum { AXIS_MOUSE_X, AXIS_MOUSE_Y, N_AXES };
 static uint8_t g_held[N_BUTTONS];
 static uint8_t g_told[N_BUTTONS];
 static int32_t g_axis[N_AXES];
+
+/* the project's floppy images, each opened once with its own overlay, and
+ * the one in the drive (machine state: a load puts the state's disk back) */
+#define MAX_FLOPPIES 16
+static int g_floppyCount;
+static int g_floppyInserted;
+static char g_floppyName[MAX_FLOPPIES][256];
+
+static void swap_floppy(void)
+{
+    if (g_floppyCount < 2) {
+        return;
+    }
+    Error *err = NULL;
+    int next = (g_floppyInserted + 1) % g_floppyCount;
+    char node[32];
+    snprintf(node, sizeof node, "chimera-fd%d", next);
+    qmp_blockdev_remove_medium("chimera-floppy", &err);
+    if (!err) {
+        qmp_blockdev_insert_medium("chimera-floppy", node, &err);
+    }
+    if (err) {
+        error_report_err(err);
+        return;
+    }
+    g_floppyInserted = next;
+}
 
 static bool is_modifier(unsigned code)
 {
@@ -273,6 +312,10 @@ static void apply_input(void)
         qemu_system_powerdown_request();   /* the ACPI power button */
     }
     g_told[BTN_POWER] = g_held[BTN_POWER];
+    if (g_held[BTN_FLOPPY_SWAP] && !g_told[BTN_FLOPPY_SWAP]) {
+        swap_floppy();   /* the next of the project's floppies goes in */
+    }
+    g_told[BTN_FLOPPY_SWAP] = g_held[BTN_FLOPPY_SWAP];
 }
 
 /* ---- the frame loop (after xemu-waterbox.c) ------------------------------ */
@@ -347,6 +390,9 @@ static void frame_machinery_init(void)
     frame_next = frame_base;
 }
 
+#define AUDIO_FRAMES 735
+static CHIMERA_INVISIBLE int16_t g_audio[AUDIO_FRAMES * 2];
+
 static bool machine_off(void)
 {
     return runstate_check(RUN_STATE_SHUTDOWN);
@@ -382,6 +428,10 @@ static void run_one_frame(void)
     }
     /* the picture: the VGA card draws its memory into the console's surface */
     qemu_console_hw_update(qemu_console_lookup_by_index(0));
+    /* the sound: everything up to this instant is mixed, and the frame takes
+     * its 735 frames of it (44100 / 60). Every frame, whether anybody listens
+     * or not: taking it runs the sound cards. */
+    chimera_audio_pull(g_audio, AUDIO_FRAMES);
 }
 
 /* after qemu_init: it returns holding the BQL and the replay lock, and the
@@ -534,12 +584,67 @@ static void add_disk(const char *id, const char *file, bool cdrom,
     arg("-drive");
     argf("if=none,id=%s,%sdriver=%s,read-only=%s,"
          "file.driver=chimera-disk,file.cow=on,"
-         "file.image.driver=file,file.image.filename=%s,file.image.locking=off",
+         "file.image.driver=file,file.image.filename=%s,file.image.locking=off,"
+         "file.image.read-only=on",
          id, cdrom ? "media=cdrom," : "", cdrom ? "raw" : image_format(file),
          cdrom ? "on" : "off", esc);
     g_free(esc);
     arg("-device");
     argf("%s,drive=%s,bus=%s,unit=0", cdrom ? "ide-cd" : "ide-hd", id, bus);
+}
+
+/* The floppy images are opened once each, beside the drive, every one with
+ * its own overlay (so what the guest wrote to a disk is still there when the
+ * disk comes back), and the drive is given the first. -blockdev would want
+ * chimera-disk in QEMU's schema; bdrv_open takes the same options as -drive
+ * does. */
+static bool open_floppies(void)
+{
+    for (int i = 0; i < g_floppyCount; i++) {
+        Error *err = NULL;
+        char node[32];
+        snprintf(node, sizeof node, "chimera-fd%d", i);
+        QDict *o = qdict_new();
+        qdict_put_str(o, "driver", "raw");
+        qdict_put_str(o, "node-name", node);
+        qdict_put_str(o, "file.driver", "chimera-disk");
+        qdict_put_str(o, "file.cow", "on");
+        qdict_put_str(o, "file.image.driver", "file");
+        qdict_put_str(o, "file.image.filename", g_floppyName[i]);
+        qdict_put_str(o, "file.image.locking", "off");
+        qdict_put_str(o, "file.image.read-only", "on");   /* writes stay in the overlay */
+        if (bdrv_open(NULL, NULL, o, BDRV_O_RDWR, &err) == NULL) {
+            snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                     g_floppyName[i]);
+            error_report_err(err);
+            return false;
+        }
+    }
+    if (g_floppyCount) {
+        Error *err = NULL;
+        qmp_blockdev_insert_medium("chimera-floppy", "chimera-fd0", &err);
+        if (err) {
+            snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                     g_floppyName[0]);
+            error_report_err(err);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* the drive's type from the first image's size: 5.25 inch for 360 KiB and
+ * 1.2 MiB images, 2.88 MiB for those, 3.5 inch 1.44 MiB for the rest */
+static const char *floppy_drive_type(const char *file)
+{
+    int64_t n = file_size(file);
+    if (n == 368640 || n == 1228800) {
+        return "120";
+    }
+    if (n > 1474560 + 512 * 18) {
+        return "288";
+    }
+    return "144";
 }
 
 static int chimera_init(void)
@@ -617,13 +722,27 @@ static int chimera_init(void)
     }
 
     static const Choice boots[] = {
-        { "hdd-first", "order=cd,menu=off" }, { "cdrom-first", "order=dc,menu=off" },
+        { "auto", "" }, { "hdd-first", "order=cd,menu=off" },
+        { "cdrom-first", "order=dc,menu=off" }, { "floppy-first", "order=acd,menu=off" },
         { NULL, NULL }
     };
     char boot_buf[32];
     const char *boot = choose("bootOrder", boots, boot_buf, sizeof boot_buf);
     if (!boot) {
         snprintf(g_loadError, sizeof g_loadError, "error.setting" TEXT_ARG "bootOrder" TEXT_ARG "%s", boot_buf);
+        return 0;
+    }
+
+    /* the sound: the PC speaker always; a Sound Blaster 16 (port 0x220,
+     * IRQ 5, DMA 1 and 5) with its OPL3; or the OPL3 alone, as an AdLib */
+    static const Choice sounds[] = {
+        { "sb16", "sb16" }, { "opl3", "opl3" }, { "speaker", "speaker" },
+        { NULL, NULL }
+    };
+    char sound_buf[16];
+    const char *sound = choose("sound", sounds, sound_buf, sizeof sound_buf);
+    if (!sound) {
+        snprintf(g_loadError, sizeof g_loadError, "error.setting" TEXT_ARG "sound" TEXT_ARG "%s", sound_buf);
         return 0;
     }
 
@@ -634,11 +753,29 @@ static int chimera_init(void)
     gmtime_r(&rtc_t, &tm);
 
     chimera_blk_latency_ns = wbx_setting_long("diskLatencyUs", 0) * 1000;
+    chimera_io_cost_ns = wbx_setting_long("portAccessNs", 1000);
 
     /* the project's files: a hard disk and a CD, from the slot map */
     char hdd[256] = "", cdrom[256] = "";
     wbx_slot_first("hdd", hdd, sizeof hdd);
     wbx_slot_first("cdrom", cdrom, sizeof cdrom);
+    g_floppyCount = 0;
+    while (g_floppyCount < MAX_FLOPPIES &&
+           wbx_slot_name("floppy", g_floppyCount, g_floppyName[g_floppyCount],
+                         sizeof g_floppyName[0]) != NULL) {
+        if (file_size(g_floppyName[g_floppyCount]) <= 0) {
+            snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                     g_floppyName[g_floppyCount]);
+            return 0;
+        }
+        g_floppyCount++;
+    }
+    g_floppyInserted = 0;
+    /* auto: the floppy if the project has one, then the hard disk, then
+     * the CD */
+    if (boot[0] == '\0') {
+        boot = g_floppyCount ? "order=acd,menu=off" : "order=cd,menu=off";
+    }
     if (!file_exists("slots") && file_exists("rom")) {
         /* a host without projects mounts one file as "rom" */
         if (looks_like_iso("rom")) {
@@ -664,7 +801,11 @@ static int chimera_init(void)
     arg("-no-user-config");
     arg("-nodefaults");
     arg("-S");                      /* the first frame starts it */
-    arg("-machine"); argf("%s", machine_name);
+    arg("-machine"); argf("%s,pcspk-audiodev=snd0", machine_name);
+    /* the "none" backend at 44100 Hz stereo, which keeps what it is given
+     * (patch 0004) */
+    arg("-audiodev");
+    arg("none,id=snd0,out.frequency=44100,out.channels=2,out.format=s16,out.fixed-settings=on");
     arg("-accel"); arg("tcg,thread=single,tb-size=256");
     arg("-cpu"); arg(cpu);
     arg("-smp"); arg("1");
@@ -692,6 +833,18 @@ static int chimera_init(void)
     if (cdrom[0]) {
         add_disk("cd0", cdrom, true, "ide.1");
     }
+    if (g_floppyCount) {
+        /* the PC's own floppy controller (the machine makes one) */
+        arg("-global"); arg("isa-fdc.fallback=144");
+        arg("-device");
+        argf("floppy,id=chimera-floppy,unit=0,drive-type=%s", floppy_drive_type(g_floppyName[0]));
+    }
+    if (strcmp(sound, "sb16") == 0) {
+        arg("-device"); arg("sb16,audiodev=snd0");
+    }
+    if (strcmp(sound, "sb16") == 0 || strcmp(sound, "opl3") == 0) {
+        arg("-device"); arg("chimera-opl3,audiodev=snd0");
+    }
     (void)q35;
 
     if (getenv("CHIMERA_PRINT_ARGS")) {
@@ -703,6 +856,9 @@ static int chimera_init(void)
 
     qemu_init(g_argc, g_argv);
     release_and_retake_locks();
+    if (!open_floppies()) {
+        return 0;
+    }
     find_memory();
     frame_machinery_init();
     return 1;
@@ -842,19 +998,15 @@ CHIMERA_EXPORT int GetVideoHeight(void)
     return g_videoHeight;
 }
 
-/* Sound: none yet (no sound card is in the machine). The package declares a
- * 44100 Hz stereo stream and each frame gives its 735 pairs of silence, so a
- * recording's sound track keeps time with its picture. */
-static CHIMERA_INVISIBLE int16_t g_silence[735 * 2];
-
+/* the frame's sound, taken at its end (run_one_frame): 735 stereo frames */
 CHIMERA_EXPORT int16_t *GetAudio(void)
 {
-    return g_silence;
+    return g_audio;
 }
 
 CHIMERA_EXPORT int GetAudioSampleCount(void)
 {
-    return 735;
+    return AUDIO_FRAMES;
 }
 
 CHIMERA_EXPORT int GetVsyncNumerator(void)
@@ -935,8 +1087,9 @@ CHIMERA_EXPORT int64_t GetMachineTimeNs(void)
  *                         "<frame> a<index>=<value>", applied before that
  *                         frame runs and held until changed
  *   CHIMERA_FRAMELOG=file a line a frame: frame, machine time, picture
- *                         size and hash (and the RAM's hash every
- *                         CHIMERA_RAMHASH_EVERY frames)
+ *                         size and hash, the sound's hash (and the RAM's
+ *                         hash every CHIMERA_RAMHASH_EVERY frames)
+ *   CHIMERA_AUDIO_OUT=file every frame's sound, 16-bit stereo at 44100 Hz
  *   CHIMERA_RAM_OUT=file  System RAM at the end
  *   CHIMERA_VIDEO_OUT=file the last picture: 12-byte header (w, h, 0), BGRA
  *   CHIMERA_STATE_OUT=file QEMU's state stream at the end
@@ -1001,6 +1154,7 @@ int main(int argc, char **argv)
     int n_input = 0;
     InputLine *input = read_input(getenv("CHIMERA_INPUT"), &n_input);
     FILE *log = getenv("CHIMERA_FRAMELOG") ? fopen(getenv("CHIMERA_FRAMELOG"), "w") : NULL;
+    FILE *audio_out = getenv("CHIMERA_AUDIO_OUT") ? fopen(getenv("CHIMERA_AUDIO_OUT"), "wb") : NULL;
     long ram_every = getenv("CHIMERA_RAMHASH_EVERY") ? strtol(getenv("CHIMERA_RAMHASH_EVERY"), NULL, 10) : 0;
     const bool timing = getenv("CHIMERA_TIMING") != NULL;
     struct timespec t0, t1;
@@ -1017,12 +1171,16 @@ int main(int argc, char **argv)
             }
         }
         run_one_frame();
+        if (audio_out) {
+            fwrite(g_audio, 4, AUDIO_FRAMES, audio_out);
+        }
         if (log) {
             uint32_t *pix = read_picture();
-            fprintf(log, "%ld %" PRId64 " %dx%d %016" PRIx64, i,
+            fprintf(log, "%ld %" PRId64 " %dx%d %016" PRIx64 " snd %016" PRIx64, i,
                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), g_videoWidth,
                     g_videoHeight,
-                    fnv1a(pix, (size_t)g_videoWidth * g_videoHeight * 4));
+                    fnv1a(pix, (size_t)g_videoWidth * g_videoHeight * 4),
+                    fnv1a(g_audio, sizeof g_audio));
             if (ram_every > 0 && (i + 1) % ram_every == 0 && g_ramPtr) {
                 fprintf(log, " ram %016" PRIx64, fnv1a(g_ramPtr, (size_t)g_ramSize));
             }
@@ -1037,6 +1195,9 @@ int main(int argc, char **argv)
     }
     if (log) {
         fclose(log);
+    }
+    if (audio_out) {
+        fclose(audio_out);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;

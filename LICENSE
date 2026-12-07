@@ -24,7 +24,9 @@ Note: this licence covers what this repository adds: the scripts, the test
 program in tests/, the package declarations and the driver
 waterbox/chimera-driver.c. Two files keep the terms they came with:
 waterbox/chimera-disk.c and waterbox/guest-syscalls.c come from the xemu
-core and are GPL-2.0-or-later, as their headers say. The patches in patches/
+core and are GPL-2.0-or-later, as their headers say, and so is
+waterbox/chimera-opl3.c; waterbox/opl3/ is Nuked OPL3, LGPL-2.1-or-later
+(waterbox/opl3/LICENSE). The patches in patches/
 modify QEMU and are offered under QEMU's own terms (GPL-2.0-only for the
 files they touch, unless the file says otherwise). The built core as a whole
 is QEMU and is distributed under the GPL version 2. What the package

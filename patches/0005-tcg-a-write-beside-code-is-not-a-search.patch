@@ -1,0 +1,97 @@
+tcg: a write to a code page that misses the code takes no locks and no search
+
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 4313864d..2511baa2 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1115,13 +1115,18 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+     PageForEachNext n;
+     bool current_tb_modified = false;
+     TranslationBlock *current_tb = NULL;
++#ifdef CHIMERA_CORE
++    bool current_tb_known = false;
++#endif
+ 
+     /* Range may not cross a page. */
+     tcg_debug_assert(((start ^ last) & TARGET_PAGE_MASK) == 0);
+ 
++#ifndef CHIMERA_CORE
+     if (retaddr && cpu && cpu->cc->tcg_ops->precise_smc) {
+         current_tb = tcg_tb_lookup(retaddr);
+     }
++#endif
+ 
+     /*
+      * We remove all the TBs in the range [start, last].
+@@ -1140,6 +1145,17 @@ tb_invalidate_phys_page_range__locked(CPUState *cpu,
+             tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+         }
+         if (!(tb_last < start || tb_start > last)) {
++#ifdef CHIMERA_CORE
++            /* CHIMERA: which block is running is looked up (a search of
++             * every translated block) only when a write does hit code, not
++             * on every write to a page that holds some */
++            if (!current_tb_known) {
++                current_tb_known = true;
++                if (retaddr && cpu && cpu->cc->tcg_ops->precise_smc) {
++                    current_tb = tcg_tb_lookup(retaddr);
++                }
++            }
++#endif
+             if (unlikely(current_tb == tb) &&
+                 (tb_cflags(current_tb) & CF_COUNT_MASK) != 1) {
+                 /*
+@@ -1207,6 +1223,38 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+  * Called via softmmu_template.h when code areas are written to with
+  * iothread mutex not held.
+  */
++#ifdef CHIMERA_CORE
++/*
++ * CHIMERA: whether a write to [start, last] of a page touches a translated
++ * block, without taking the page locks. DOS keeps code and data on the same
++ * pages, so most writes to a page that holds code hit only data, and taking
++ * the locks (a tree of pages built for the purpose) cost more than the write.
++ * With one processor thread (icount forces it) nothing else changes the
++ * page's list meanwhile.
++ */
++static bool chimera_write_hits_code(PageDesc *p, tb_page_addr_t start,
++                                    tb_page_addr_t last)
++{
++    TranslationBlock *tb;
++    PageForEachNext n;
++
++    PAGE_FOR_EACH_TB(start, last, p, tb, n) {
++        tb_page_addr_t tb_start = tb_page_addr0(tb);
++        tb_page_addr_t tb_last = tb_start + tb->size - 1;
++        if (n == 0) {
++            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
++        } else {
++            tb_start = tb_page_addr1(tb);
++            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
++        }
++        if (!(tb_last < start || tb_start > last)) {
++            return true;
++        }
++    }
++    return false;
++}
++#endif
++
+ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+                                    unsigned len, uintptr_t ra)
+ {
+@@ -1214,6 +1262,14 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+ 
+     if (p) {
+         ram_addr_t last = start + len - 1;
++#ifdef CHIMERA_CORE
++        if (!qemu_tcg_mttcg_enabled() && !chimera_write_hits_code(p, start, last)) {
++            if (!p->first_tb) {
++                tlb_unprotect_code(start);
++            }
++            return;
++        }
++#endif
+         struct page_collection *pages = page_collection_lock(start, last);
+ 
+         tb_invalidate_phys_page_range__locked(cpu, pages, p,

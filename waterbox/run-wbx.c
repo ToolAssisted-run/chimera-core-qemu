@@ -8,7 +8,7 @@
  *          [--input F] [--framelog F] [--ramhash-every N]
  *          [--ram-out F] [--video-out F] [--state-out F]
  *          [--rerecord] [--save-at N --state-file F] [--load F]
- *          [--timing N]
+ *          [--timing N] [--audio-out F]
  *
  * --rerecord   saves and loads miniBox's snapshot around every frame
  * --save-at N  after frame N (counted from 1), writes the snapshot to
@@ -16,6 +16,10 @@
  * --load F     loads a snapshot written by --save-at before the first frame,
  *              and numbers frames from the frame it was saved after
  * --timing N   says how many frames a second every N frames ran at
+ * --no-state-loaded  with --rerecord: does not tell the core a state was
+ *              loaded (for finding what a load changes)
+ * --flush-every-frame  tells the core a state was loaded before every frame,
+ *              with no load
  *
  * Based on the xemu core's run-wbx.c.
  */
@@ -98,11 +102,11 @@ typedef struct { long frame; char kind; int index, value; } InputLine;
 int main(int argc, char **argv)
 {
     const char *wbx = 0, *inputPath = 0, *logPath = 0, *ramOut = 0, *videoOut = 0;
-    const char *stateOut = 0, *stateFile = 0, *loadPath = 0;
+    const char *stateOut = 0, *stateFile = 0, *loadPath = 0, *audioOut = 0;
     const char *mounts[64];
     int nmounts = 0;
     long frames = 60, ramEvery = 0, saveAt = -1;
-    int rerecord = 0;
+    int rerecord = 0, noStateLoaded = 0, flushEveryFrame = 0;
     long timingEvery = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -118,6 +122,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--state-file") && i + 1 < argc) stateFile = argv[++i];
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) loadPath = argv[++i];
         else if (!strcmp(argv[i], "--rerecord")) rerecord = 1;
+        else if (!strcmp(argv[i], "--no-state-loaded")) noStateLoaded = 1;
+        else if (!strcmp(argv[i], "--flush-every-frame")) flushEveryFrame = 1;
+        else if (!strcmp(argv[i], "--audio-out") && i + 1 < argc) audioOut = argv[++i];
         else if (!strcmp(argv[i], "--timing") && i + 1 < argc) timingEvery = strtol(argv[++i], 0, 0);
         else if (!wbx) wbx = argv[i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
@@ -188,6 +195,9 @@ int main(int argc, char **argv)
     intfn GetVideoWidth = (intfn)proc("GetVideoWidth");
     intfn GetVideoHeight = (intfn)proc("GetVideoHeight");
     i64fn GetMachineTimeNs = (i64fn)proc("GetMachineTimeNs");
+    typedef int16_t *(*audiofn)(void);
+    audiofn GetAudio = (audiofn)proc("GetAudio");
+    intfn GetAudioSampleCount = (intfn)proc("GetAudioSampleCount");
     typedef uint8_t *(*ptrfn_i)(int);
     typedef int64_t (*i64fn_i)(int);
     ptrfn_i GetMemoryDomainPtr = (ptrfn_i)proc("GetMemoryDomainPtr");
@@ -212,6 +222,7 @@ int main(int argc, char **argv)
     }
 
     FILE *log = logPath ? fopen(logPath, "w") : NULL;
+    FILE *af = audioOut ? fopen(audioOut, "wb") : NULL;
     membuf st = { 0 };
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -230,7 +241,9 @@ int main(int argc, char **argv)
             st.pos = 0;
             wbx_load_state(g_h, mem_read, (uintptr_t)&st, &r);
             if (r.error_message[0]) { fprintf(stderr, "load_state: %s\n", r.error_message); return 1; }
-            StateLoaded();
+            if (!noStateLoaded) StateLoaded();
+        } else if (flushEveryFrame) {
+            StateLoaded();   /* what a load tells the core, with no load */
         }
         while (next < ninput && input[next].frame <= i) {
             InputLine *l = &input[next++];
@@ -238,11 +251,14 @@ int main(int argc, char **argv)
             else if (l->kind == 'a') SetAxis(l->index, l->value);
         }
         FrameAdvance(0);
+        if (af) {
+            fwrite(GetAudio(), 4, (size_t)GetAudioSampleCount(), af);
+        }
         if (log) {
             uint32_t *pix = GetVideoBgra();
             int w = GetVideoWidth(), h = GetVideoHeight();
-            fprintf(log, "%ld %" PRId64 " %dx%d %016" PRIx64, i, GetMachineTimeNs(), w, h,
-                    fnv1a(pix, (size_t)w * h * 4));
+            fprintf(log, "%ld %" PRId64 " %dx%d %016" PRIx64 " snd %016" PRIx64, i, GetMachineTimeNs(), w, h,
+                    fnv1a(pix, (size_t)w * h * 4), fnv1a(GetAudio(), (size_t)GetAudioSampleCount() * 4));
             if (ramEvery > 0 && (i + 1) % ramEvery == 0) {
                 fprintf(log, " ram %016" PRIx64, fnv1a(GetMemoryDomainPtr(0), (size_t)GetMemoryDomainSize(0)));
             }
@@ -269,6 +285,7 @@ int main(int argc, char **argv)
         }
     }
     if (log) fclose(log);
+    if (af) fclose(af);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     fprintf(stderr, "run-wbx: ran %ld frames in %.2f s (%.1f frames a second), machine time %" PRId64 " ns\n",

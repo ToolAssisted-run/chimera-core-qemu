@@ -2,11 +2,11 @@
   "package": "qemu",
   "effectiveTerms": "GPL-2.0-only",
   "commercialUse": "allowed under the GPL",
-  "note": "The built core is QEMU (GPL-2.0-only overall, with files under LGPL-2.1, MIT and BSD terms) with this repository's patches and driver, and is distributed under the GPL version 2. The firmware it carries is SeaBIOS and SeaVGABIOS (LGPL-3.0-or-later), the binaries QEMU itself ships in pc-bios/. glib, pixman, zlib and libfdt are linked in statically.",
+  "note": "The built core is QEMU (GPL-2.0-only overall, with files under LGPL-2.1, MIT and BSD terms) with this repository's patches and driver, and is distributed under the GPL version 2. The OPL3 is Nuked OPL3 (LGPL-2.1-or-later). The firmware it carries is SeaBIOS and SeaVGABIOS (LGPL-3.0-or-later), the binaries QEMU itself ships in pc-bios/. glib, pixman, zlib and libfdt are linked in statically.",
   "components": [
     {
       "name": "chimera-core-qemu (integration)",
-      "license": "MIT (waterbox/chimera-disk.c and waterbox/guest-syscalls.c: GPL-2.0-or-later); patches/ under QEMU's terms",
+      "license": "MIT (waterbox/chimera-disk.c, guest-syscalls.c and chimera-opl3.c: GPL-2.0-or-later); patches/ under QEMU's terms",
       "url": "https://github.com/ToolAssisted-run/chimera-core-qemu",
       "commit": "{selfCommit}",
       "file": "LICENSE",
@@ -38,6 +38,14 @@
       "license": "GPL-3.0",
       "url": "https://www.gnu.org/licenses/gpl-3.0.html",
       "file": "licenses/GPL-3.0.txt"
+    },
+    {
+      "name": "Nuked OPL3 1.8 (waterbox/opl3, the OPL3 of the Sound Blaster 16)",
+      "license": "LGPL-2.1-or-later",
+      "url": "https://github.com/nukeykt/Nuked-OPL3",
+      "commit": "765ec962e473aeb767e4cba74ffdc8f588ffbfe8",
+      "file": "waterbox/opl3/LICENSE",
+      "sourceUrl": "https://github.com/nukeykt/Nuked-OPL3/archive/765ec962e473aeb767e4cba74ffdc8f588ffbfe8.tar.gz"
     },
     {
       "name": "GLib",

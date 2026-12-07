@@ -63,7 +63,7 @@ prepare() {
 # native <dir> <frames> <tag> [input]: the reference, in <dir>, writing <tag>.*
 native_run() {
 	( cd "$1" && env CHIMERA_FRAMES="$2" CHIMERA_FRAMELOG="$3.log" CHIMERA_RAMHASH_EVERY=60 \
-		CHIMERA_VIDEO_OUT="$3.video" CHIMERA_STATE_OUT="$3.state" ${4:+CHIMERA_INPUT=$4} \
+		CHIMERA_VIDEO_OUT="$3.video" CHIMERA_STATE_OUT="$3.state" CHIMERA_AUDIO_OUT="$3.snd" ${4:+CHIMERA_INPUT=$4} \
 		"$native" > "$3.out" 2>&1 )
 }
 
@@ -74,12 +74,12 @@ sandbox_run() {
 	set -- --mount slots="$d/slots" "$@"
 	for f in $firmware; do set -- --mount "/$f=$d/$f" "$@"; done
 	for f in "$d"/*; do
-		case "$(basename "$f")" in slots|settings|*.bin|*.log|*.out|*.video|*.state|*.ram|*.st) ;;
+		case "$(basename "$f")" in slots|settings|*.bin|*.log|*.out|*.video|*.state|*.ram|*.st|*.snd) ;;
 		*) set -- --mount "$(basename "$f")=$f" "$@" ;; esac
 	done
 	[ -f "$d/settings" ] && set -- --mount settings="$d/settings" "$@"
 	"$runwbx" "$wbx" --frames "$n" --framelog "$d/$t.log" --ramhash-every 60 \
-		--video-out "$d/$t.video" ${in:+--input "$in"} "$@" > "$d/$t.out" 2>&1
+		--video-out "$d/$t.video" --audio-out "$d/$t.snd" ${in:+--input "$in"} "$@" > "$d/$t.out" 2>&1
 }
 
 frames_ran() { [ -s "$1" ] && [ "$(wc -l < "$1")" -ge "$2" ]; }
@@ -89,6 +89,10 @@ mkdir -p "$gate/shared"
 disk="$gate/shared/inputtest.img"
 nasm -f bin -o "$gate/shared/boot.bin" "$root/tests/boot/inputtest.asm" || { echo "nasm failed" >&2; exit 2; }
 python3 -c "b=open('$gate/shared/boot.bin','rb').read(); open('$disk','wb').write(b+bytes(1048576-len(b)))"
+# the same program on a 1.44 MiB floppy, and a second floppy whose first byte
+# is 0x2C (the program's own first byte is 0xFA, cli)
+floppy1="$gate/shared/floppy1.img" floppy2="$gate/shared/floppy2.img"
+python3 -c "b=open('$gate/shared/boot.bin','rb').read(); open('$floppy1','wb').write(b+bytes(1474560-len(b))); open('$floppy2','wb').write(bytes([0x2C])+bytes(1474559))"
 
 A=$(button "Key A"); ENTER=$(button "Key Enter")
 input="$gate/shared/input.txt"
@@ -150,6 +154,75 @@ PY
 		PASS "input - A and Enter typed through the PS/2 keyboard reach the guest (two keys in its bar, the last key's colour), the mouse moves its dot, and the frames before the first press are the run without input"
 	else
 		FAIL "input - the picture does not show the input ($gate/native/w.video, $d/none.video)"
+	fi
+fi
+
+# 3b. the sound: the PC speaker, the Sound Blaster 16 (DMA) and the OPL3 are
+# heard, each frame has its 735 frames, and the cards are what makes it
+# (the frame log of legs 1 and 2 already holds every frame's sound)
+d="$gate/sound"; prepare "$d" hdd "$disk" '{"sound": "opl3"}'
+sandbox_run "$d" "$frames" opl3 ""
+printf '{"sound": "speaker"}\n' > "$d/settings"
+sandbox_run "$d" "$frames" speaker ""
+if ! frames_ran "$d/speaker.log" "$frames" || ! frames_ran "$d/opl3.log" "$frames"; then
+	FAIL "sound - a run did not finish ($d)"
+else
+	python3 - "$gate/native/w.snd" "$gate/native/a.snd" "$d/opl3.snd" "$d/speaker.snd" "$frames" <<'PY'
+import struct, sys
+def load(p):
+    b = open(p, "rb").read(); return struct.unpack("<%dh" % (len(b) // 2), b)
+sb, nat, opl, spk = (load(p) for p in sys.argv[1:5]); frames = int(sys.argv[5])
+size_ok = all(len(x) == frames * 735 * 2 for x in (sb, nat, opl, spk))
+# the speaker sounds 9 ticks of every 32, the others all the time
+heard = lambda x: sum(1 for v in x[20 * 1470:] if v) > len(x) // 20
+# the speaker alone is a 440 Hz square: two levels; the cards add others
+levels = lambda x: len(set(x[60 * 1470:61 * 1470]))
+print(f"  735 frames a frame: {size_ok}; heard: sb16 {heard(sb)}, opl3 {heard(opl)}, speaker {heard(spk)}; "
+      f"native == sandbox: {sb == nat}; the three settings differ: {len({sb, opl, spk}) == 3}; "
+      f"levels in frame 60: {levels(sb)}, {levels(opl)}, {levels(spk)}")
+sys.exit(0 if size_ok and heard(sb) and heard(opl) and heard(spk) and sb == nat and len({sb, opl, spk}) == 3 else 1)
+PY
+	if [ $? -eq 0 ]; then
+		PASS "sound - 735 stereo frames every frame, native == sandbox, and the Sound Blaster 16, the OPL3 and the PC speaker each change what is heard"
+	else
+		FAIL "sound - the sound is not what the test program plays ($d)"
+	fi
+fi
+
+# 3c. the floppy: the program boots from a floppy (the BIOS reads it by DMA),
+# the swap button puts the second floppy in, and the program reads it
+d="$gate/floppy"; prepare "$d" floppy "$floppy1"
+ln -s "$floppy2" "$d/floppy2.img"
+printf '{"floppy": ["floppy1.img", "floppy2.img"]}\n' > "$d/slots"
+SWAP=$(button "Floppy Swap"); R=$(button "Key R")
+printf '150 b%s=1\n152 b%s=0\n180 b%s=1\n183 b%s=0\n' "$SWAP" "$SWAP" "$R" "$R" > "$d/input.txt"
+printf '180 b%s=1\n183 b%s=0\n' "$R" "$R" > "$d/noswap.txt"
+native_run "$d" "$frames" a "$d/input.txt"
+sandbox_run "$d" "$frames" w "$d/input.txt"
+sandbox_run "$d" "$frames" noswap "$d/noswap.txt"
+if ! frames_ran "$d/w.log" "$frames" || ! frames_ran "$d/a.log" "$frames"; then
+	FAIL "floppy - a run did not finish ($d)"
+elif ! cmp -s "$d/a.log" "$d/w.log"; then
+	FAIL "floppy - native and sandbox differ ($d/a.log, $d/w.log)"
+else
+	python3 - "$d/w.video" "$d/noswap.video" "$d/w.log" "$d/noswap.log" <<'PY'
+import struct, sys
+def pic(p):
+    b = open(p, "rb").read(); w, h, _ = struct.unpack("<III", b[:12]); return w, h, b[12:]
+w, h, a = pic(sys.argv[1]); _, _, n = pic(sys.argv[2])
+px = lambda b, x, y: b[(y * w + x) * 4:(y * w + x) * 4 + 3]
+# the sector byte's block (rows 100-119 at 320x200, 200-239 shown), in the
+# VGA's default palette: 0x2C is yellow, 0xFA black (bytes in BGRA order)
+before = [l.split()[3] for l in open(sys.argv[3])][:150] == [l.split()[3] for l in open(sys.argv[4])][:150]
+ok = (w, h) == (640, 400) and px(a, 4, 220) == bytes.fromhex("00ffff") and px(n, 4, 220) == b"\0\0\0" and before
+print(f"  {w}x{h}; the block after R: {px(a, 4, 220)[::-1].hex()} with the swap, {px(n, 4, 220)[::-1].hex()} without; "
+      f"the pictures before the swap the same: {before}")
+sys.exit(0 if ok else 1)
+PY
+	if [ $? -eq 0 ]; then
+		PASS "floppy - booted from a floppy, native == sandbox; after Floppy Swap the program reads the second floppy's first byte, without it its own"
+	else
+		FAIL "floppy - the swap did not reach the program ($d)"
 	fi
 fi
 

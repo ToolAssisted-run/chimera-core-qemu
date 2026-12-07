@@ -1,0 +1,78 @@
+timing: an IN or OUT takes the machine portAccessNs, not one instruction's time
+
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 2998b1aa..b5bf9c47 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -29,40 +29,65 @@
+ #include "tcg/helper-tcg.h"
+ #include "hw/i386/apic.h"
+ 
++#ifdef CHIMERA_CORE
++/*
++ * CHIMERA: an IN or OUT takes the machine chimera_io_cost_ns (the core's
++ * portAccessNs setting; about 1 us on a real PC's ISA bus), not one icount
++ * step. A program that waits by reading a port in a loop (the VGA's retrace
++ * bit, a status register) then runs that loop as often as on a PC, not a
++ * thousand times as often, and each of those reads costs the emulator about
++ * a microsecond of its own.
++ */
++extern int64_t chimera_io_cost_ns;
++void chimera_icount_charge(CPUState *cpu, int64_t ns);
++#define CHIMERA_IO_COST(env) chimera_icount_charge(env_cpu(env), chimera_io_cost_ns)
++#else
++#define CHIMERA_IO_COST(env) do { } while (0)
++#endif
++
+ void helper_outb(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+     address_space_stb(&address_space_io, port, data,
+                       cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
+ }
+ 
+ target_ulong helper_inb(CPUX86State *env, uint32_t port)
+ {
+-    return address_space_ldub(&address_space_io, port,
+-                              cpu_get_mem_attrs(env), NULL);
++    target_ulong v = address_space_ldub(&address_space_io, port,
++                         cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
++    return v;
+ }
+ 
+ void helper_outw(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+     address_space_stw_le(&address_space_io, port, data,
+                          cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
+ }
+ 
+ target_ulong helper_inw(CPUX86State *env, uint32_t port)
+ {
+-    return address_space_lduw_le(&address_space_io, port,
+-                                 cpu_get_mem_attrs(env), NULL);
++    target_ulong v = address_space_lduw_le(&address_space_io, port,
++                         cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
++    return v;
+ }
+ 
+ void helper_outl(CPUX86State *env, uint32_t port, uint32_t data)
+ {
+     address_space_stl_le(&address_space_io, port, data,
+                          cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
+ }
+ 
+ target_ulong helper_inl(CPUX86State *env, uint32_t port)
+ {
+-    return address_space_ldl_le(&address_space_io, port,
+-                                cpu_get_mem_attrs(env), NULL);
++    target_ulong v = address_space_ldl_le(&address_space_io, port,
++                         cpu_get_mem_attrs(env), NULL);
++    CHIMERA_IO_COST(env);
++    return v;
+ }
+ 
+ target_ulong helper_read_cr8(CPUX86State *env)

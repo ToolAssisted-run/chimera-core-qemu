@@ -1,10 +1,71 @@
 determinism: disk completions, the soft reset, warps and the state stream follow the machine's clock
 
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index b2f4c80b..e916a393 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -858,6 +858,21 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+                 }
+                 cpu->exception_index = -1;
+                 *last_tb = NULL;
++#ifdef CHIMERA_CORE
++                /*
++                 * CHIMERA: the target takes one request a call (x86: an APIC
++                 * poll before a PIC interrupt). Whatever is still pending is
++                 * looked at by the next block, not at the next exit: the
++                 * exit flag was cleared above, and blocks chained to each
++                 * other never come back here, so a pending interrupt waited
++                 * for the next deadline when the translated code was warm and
++                 * came at once when it had just been thrown away (a loaded
++                 * state). Measured: a mouse interrupt 743 us late.
++                 */
++                if (cpu->interrupt_request) {
++                    qatomic_set(&cpu->neg.icount_decr.u16.high, -1);
++                }
++#endif
+             }
+         }
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_EXITTB)) {
 diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
-index b1b6c005..c61d1c25 100644
+index b1b6c005..40e7ef38 100644
 --- a/accel/tcg/icount-common.c
 +++ b/accel/tcg/icount-common.c
-@@ -309,6 +309,29 @@ void icount_start_warp_timer(void)
+@@ -289,6 +289,34 @@ static void icount_timer_cb(void *opaque)
+     icount_warp_rt();
+ }
+ 
++#ifdef CHIMERA_CORE
++/*
++ * CHIMERA: an instruction that takes the machine longer than one icount step:
++ * the time is taken from the processor's budget, so the machine's clock moves
++ * on by it, and never past the next deadline (the budget ends there). Used for
++ * the x86 port instructions (patch 0006).
++ */
++int64_t chimera_io_cost_ns;
++void chimera_icount_charge(CPUState *cpu, int64_t ns);
++void chimera_icount_charge(CPUState *cpu, int64_t ns)
++{
++    if (!icount_enabled() || cpu == NULL || ns <= 0) {
++        return;
++    }
++    int64_t insns = ns >> qatomic_read(&timers_state.icount_time_shift);
++    int64_t left = (int64_t)cpu->neg.icount_decr.u16.low + cpu->icount_extra;
++    if (insns > left) {
++        insns = left;
++    }
++    if (insns <= 0) {
++        return;
++    }
++    left -= insns;
++    cpu->neg.icount_decr.u16.low = MIN(left, 0xffff);
++    cpu->icount_extra = left - cpu->neg.icount_decr.u16.low;
++}
++#endif
++
+ void icount_start_warp_timer(void)
+ {
+     int64_t clock;
+@@ -309,6 +337,29 @@ void icount_start_warp_timer(void)
              return;
          }
  
@@ -251,6 +312,86 @@ index 90c086f1..258ac0da 100644
  }
  
  /*
+diff --git a/hw/dma/i8257.c b/hw/dma/i8257.c
+index 57715498..80c097db 100644
+--- a/hw/dma/i8257.c
++++ b/hw/dma/i8257.c
+@@ -375,7 +375,16 @@ static void i8257_dma_run(void *opaque)
+     d->running = 0;
+ out:
+     if (rearm) {
++#ifdef CHIMERA_CORE
++        /* CHIMERA: a transfer that is not finished goes on 1 ms of machine
++         * time later, not in an idle bottom half, which runs when the main
++         * loop is idle, a host moment. The floppy finishes its transfers in
++         * the first run; a Sound Blaster tops its buffer up every 1 ms. */
++        timer_mod_ns(d->chimera_timer,
++                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
++#else
+         qemu_bh_schedule_idle(d->dma_bh);
++#endif
+         d->dma_bh_scheduled = true;
+     }
+ }
+@@ -598,6 +607,7 @@ static void i8257_realize(DeviceState *dev, Error **errp)
+     }
+ 
+     d->dma_bh = qemu_bh_new(i8257_dma_run, d);
++    d->chimera_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, i8257_dma_run, d);
+ }
+ 
+ static const Property i8257_properties[] = {
+diff --git a/hw/ide/ahci-internal.h b/hw/ide/ahci-internal.h
+index a318f368..f6859d37 100644
+--- a/hw/ide/ahci-internal.h
++++ b/hw/ide/ahci-internal.h
+@@ -313,6 +313,7 @@ struct AHCIDevice {
+     AHCIPortRegs port_regs;
+     struct AHCIState *hba;
+     QEMUBH *check_bh;
++    QEMUTimer *chimera_check_timer; /* CHIMERA: see ahci_init_d2h */
+     uint8_t *lst;
+     uint8_t *res_fis;
+     bool done_first_drq;
+diff --git a/hw/ide/ahci.c b/hw/ide/ahci.c
+index 749f0efa..63ee5c6f 100644
+--- a/hw/ide/ahci.c
++++ b/hw/ide/ahci.c
+@@ -583,6 +583,14 @@ static void ahci_check_cmd_bh(void *opaque)
+     check_cmd(ad->hba, ad->port_no);
+ }
+ 
++#ifdef CHIMERA_CORE
++static void ahci_check_cmd_timer(void *opaque)
++{
++    AHCIDevice *ad = opaque;
++    check_cmd(ad->hba, ad->port_no);
++}
++#endif
++
+ static void ahci_init_d2h(AHCIDevice *ad)
+ {
+     IDEState *ide_state = &ad->port.ifs[0];
+@@ -1554,9 +1562,19 @@ static void ahci_cmd_done(const IDEDMA *dma)
+ 
+     if (!(ide_state->status & ERR_STAT) &&
+         ad->port_regs.cmd_issue && !ad->check_bh) {
++#ifdef CHIMERA_CORE
++        /* CHIMERA: the next command is looked at on the machine's clock, at
++         * this instant, not in a bottom half the main loop runs later */
++        if (!ad->chimera_check_timer) {
++            ad->chimera_check_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                                   ahci_check_cmd_timer, ad);
++        }
++        timer_mod_ns(ad->chimera_check_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++#else
+         ad->check_bh = qemu_bh_new_guarded(ahci_check_cmd_bh, ad,
+                                            &ad->mem_reentrancy_guard);
+         qemu_bh_schedule(ad->check_bh);
++#endif
+     }
+ }
+ 
 diff --git a/hw/ide/core.c b/hw/ide/core.c
 index befbab94..09789043 100644
 --- a/hw/ide/core.c
@@ -272,6 +413,26 @@ index befbab94..09789043 100644
      }
  
      bus->cmd = val;
+diff --git a/include/hw/dma/i8257.h b/include/hw/dma/i8257.h
+index 33b6286d..755f5327 100644
+--- a/include/hw/dma/i8257.h
++++ b/include/hw/dma/i8257.h
+@@ -2,6 +2,7 @@
+ #define HW_I8257_H
+ 
+ #include "hw/isa/isa.h"
++#include "qemu/timer.h"
+ #include "system/ioport.h"
+ #include "qom/object.h"
+ 
+@@ -39,6 +40,7 @@ struct I8257State {
+     MemoryRegion cont_io;
+ 
+     QEMUBH *dma_bh;
++    QEMUTimer *chimera_timer; /* CHIMERA: the bottom half's place, on the machine's clock */
+     bool dma_bh_scheduled;
+     int running;
+     PortioList portio_page;
 diff --git a/migration/ram.c b/migration/ram.c
 index 8918b2f0..2c153b8b 100644
 --- a/migration/ram.c
