@@ -430,3 +430,14 @@ the sandbox at 250 MIPS, Cirrus card, Sound Blaster 16:
   its welcome screen; 50, 44, 30, 37, 37 frames a second over the next 3000
   (waiting at the screen). Setup was not taken further. No Windows 7 disc is
   here.
+
+## On Windows (2026-12-07)
+
+The package of commit 4e26af2 through Chimera's own `chimera-run.exe`
+(built for Windows x86-64 from Chimera main), on Windows 11 Home in a KVM
+VM on jaffanator01, against Linux's `chimera-run` on the same projects:
+System RAM at the end the same, byte for byte, for the test program from
+the hard disk with a movie typing and moving the mouse (240 frames, 5 s),
+from two floppies with a swap (240 frames, 3 s), and TinyCore 17 from its
+CD (3600 frames, 23 s on the VM, 33 s on Linux). Chimera's window was not
+run on Windows (no Qt for Windows is built here). Not run on macOS.
