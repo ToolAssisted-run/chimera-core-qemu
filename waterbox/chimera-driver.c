@@ -11,12 +11,12 @@
  *   and Chimera calls the exports below.
  *
  * The machine is an x86 PC: one processor on TCG (QEMU's software CPU), a
- * VGA card, a PS/2 keyboard and mouse, an IDE hard disk and CD drive, a
- * floppy drive, the PC speaker, a Sound Blaster 16 with an OPL3, and
- * SeaBIOS. Its clock is the instruction count (-icount): every instruction
- * costs 2^shift ns of machine time and nothing reads the host's clock, so a
- * frame is a fixed slice of the machine's time, 1/60 s, and the same inputs
- * give the same frames.
+ * VGA card, a PS/2 keyboard and mouse, an IDE hard disk, one CD drive (two
+ * when the project has a disc for the second), a floppy drive, the PC
+ * speaker, a Sound Blaster 16 with an OPL3, and SeaBIOS. Its clock is the
+ * instruction count (-icount): every instruction costs 2^shift ns of machine
+ * time and nothing reads the host's clock, so a frame is a fixed slice of the
+ * machine's time, 1/60 s, and the same inputs give the same frames.
  *
  * Built on the xemu core's ui/xemu-waterbox.c (the frame loop, the warp
  * governor, the state stream), which is QEMU in the same sandbox.
@@ -42,6 +42,7 @@
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "block/block-global-state.h"
+#include "system/block-backend.h"
 #include "qemu-main.h"
 #include "standard-headers/linux/input-event-codes.h"
 
@@ -81,6 +82,11 @@ void chimera_audio_pull(int16_t *out, int frames);
 /* block/qapi-system.c: the floppy drive's medium, changed by the swap button */
 void qmp_blockdev_remove_medium(const char *id, Error **errp);
 void qmp_blockdev_insert_medium(const char *id, const char *node_name, Error **errp);
+/* the same file: the first CD drive's tray and disc, changed by the CD swap
+ * button */
+void qmp_eject(const char *device, const char *id, bool has_force, bool force,
+               Error **errp);
+void qmp_blockdev_close_tray(const char *device, const char *id, Error **errp);
 
 #ifndef __GLIBC__
 /* The sandbox's musl has no signals and no sigsetjmp. Every QEMU call site
@@ -183,6 +189,7 @@ enum {
     BTN_RESET,
     BTN_POWER,
     BTN_FLOPPY_SWAP,
+    BTN_CD_SWAP,
     N_BUTTONS
 };
 /* the mouse's movement this frame, in its own counts */
@@ -221,6 +228,49 @@ static void swap_floppy(void)
         return;
     }
     g_floppyInserted = next;
+}
+
+/* The project's CD images for the first CD drive, and the one in it (machine
+ * state, as the floppy's). The first is the drive's own medium, opened by
+ * -drive as before there were several; the others are opened at power-on
+ * beside it. Every image is held open for the machine's whole life: the
+ * hard disk's overlay can record a sector as a copy of a CD's (chimera-disk's
+ * mirrors), and reads it from that CD's node again later, whichever disc is
+ * in the drive by then. */
+#define MAX_CDS 16
+static int g_cdCount;
+static int g_cdInserted;
+static char g_cdName[MAX_CDS][256];
+static BlockDriverState *g_cdNode[MAX_CDS];
+
+/* What a person does to change a disc, at one instant: the tray opens (even
+ * one the guest locked: the button is the person's hand, and a refused swap
+ * would leave a movie with a press that did nothing), the disc comes out,
+ * the next goes in, the tray closes. The drive tells the guest as QEMU's
+ * own "change" command does: the next command the guest sends is answered
+ * NOT READY, medium not present, the one after UNIT ATTENTION, medium may
+ * have changed, and GET EVENT STATUS NOTIFICATION reports new media - which
+ * is how DOS's, Windows' and Linux's CD drivers find a new disc. */
+static void swap_cd(void)
+{
+    if (g_cdCount < 2) {
+        return;
+    }
+    Error *err = NULL;
+    int next = (g_cdInserted + 1) % g_cdCount;
+    BlockBackend *blk = blk_by_name("cd0");
+    qmp_eject("cd0", NULL, true, true, &err);
+    if (!err) {
+        blk_insert_bs(blk, g_cdNode[next], &err);
+    }
+    if (!err) {
+        qmp_blockdev_close_tray("cd0", NULL, &err);
+    }
+    if (err) {
+        error_report_err(err);
+        return;
+    }
+    g_cdInserted = next;
 }
 
 static bool is_modifier(unsigned code)
@@ -316,6 +366,10 @@ static void apply_input(void)
         swap_floppy();   /* the next of the project's floppies goes in */
     }
     g_told[BTN_FLOPPY_SWAP] = g_held[BTN_FLOPPY_SWAP];
+    if (g_held[BTN_CD_SWAP] && !g_told[BTN_CD_SWAP]) {
+        swap_cd();   /* the next of the project's CDs goes in */
+    }
+    g_told[BTN_CD_SWAP] = g_held[BTN_CD_SWAP];
 }
 
 /* ---- the frame loop (after xemu-waterbox.c) ------------------------------ */
@@ -578,8 +632,16 @@ static void argf(const char *fmt, ...)
 
 /* the disk: an image read through chimera-disk, every write kept in memory */
 static void add_disk(const char *id, const char *file, bool cdrom,
-                     const char *bus)
+                     const char *bus, int unit)
 {
+    if (file == NULL) {
+        /* a CD drive with no disc */
+        arg("-drive");
+        argf("if=none,id=%s,media=cdrom,read-only=on", id);
+        arg("-device");
+        argf("ide-cd,drive=%s,bus=%s,unit=%d", id, bus, unit);
+        return;
+    }
     char *esc = escape_commas(file);
     arg("-drive");
     argf("if=none,id=%s,%sdriver=%s,read-only=%s,"
@@ -590,7 +652,7 @@ static void add_disk(const char *id, const char *file, bool cdrom,
          cdrom ? "on" : "off", esc);
     g_free(esc);
     arg("-device");
-    argf("%s,drive=%s,bus=%s,unit=0", cdrom ? "ide-cd" : "ide-hd", id, bus);
+    argf("%s,drive=%s,bus=%s,unit=%d", cdrom ? "ide-cd" : "ide-hd", id, bus, unit);
 }
 
 /* The floppy images are opened once each, beside the drive, every one with
@@ -626,6 +688,48 @@ static bool open_floppies(void)
         if (err) {
             snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
                      g_floppyName[0]);
+            error_report_err(err);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The first CD drive's other discs, opened as the drive's own first disc is
+ * (read-only, through chimera-disk), and that first disc held too, so that
+ * taking it out does not close it. Nothing here is seen by the guest; the
+ * drive keeps the first disc until the swap button is pressed. */
+static bool open_cds(void)
+{
+    if (g_cdCount < 2) {
+        return true;
+    }
+    BlockBackend *blk = blk_by_name("cd0");
+    g_cdNode[0] = blk ? blk_bs(blk) : NULL;
+    if (g_cdNode[0] == NULL) {
+        snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                 g_cdName[0]);
+        return false;
+    }
+    bdrv_ref(g_cdNode[0]);
+    for (int i = 1; i < g_cdCount; i++) {
+        Error *err = NULL;
+        char node[32];
+        snprintf(node, sizeof node, "chimera-cd%d", i);
+        QDict *o = qdict_new();
+        qdict_put_str(o, "driver", "raw");
+        qdict_put_str(o, "node-name", node);
+        qdict_put_str(o, "read-only", "on");
+        qdict_put_str(o, "file.driver", "chimera-disk");
+        qdict_put_str(o, "file.cow", "on");
+        qdict_put_str(o, "file.image.driver", "file");
+        qdict_put_str(o, "file.image.filename", g_cdName[i]);
+        qdict_put_str(o, "file.image.locking", "off");
+        qdict_put_str(o, "file.image.read-only", "on");
+        g_cdNode[i] = bdrv_open(NULL, NULL, o, 0, &err);
+        if (g_cdNode[i] == NULL) {
+            snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                     g_cdName[i]);
             error_report_err(err);
             return false;
         }
@@ -755,10 +859,23 @@ static int chimera_init(void)
     chimera_blk_latency_ns = wbx_setting_long("diskLatencyUs", 0) * 1000;
     chimera_io_cost_ns = wbx_setting_long("portAccessNs", 1000);
 
-    /* the project's files: a hard disk and a CD, from the slot map */
-    char hdd[256] = "", cdrom[256] = "";
+    /* the project's files: a hard disk, the CDs, a disc for the second CD
+     * drive and the floppies, from the slot map */
+    char hdd[256] = "", cdrom2[256] = "";
     wbx_slot_first("hdd", hdd, sizeof hdd);
-    wbx_slot_first("cdrom", cdrom, sizeof cdrom);
+    wbx_slot_first("cdrom2", cdrom2, sizeof cdrom2);
+    g_cdCount = 0;
+    while (g_cdCount < MAX_CDS &&
+           wbx_slot_name("cdrom", g_cdCount, g_cdName[g_cdCount],
+                         sizeof g_cdName[0]) != NULL) {
+        if (file_size(g_cdName[g_cdCount]) <= 0) {
+            snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s",
+                     g_cdName[g_cdCount]);
+            return 0;
+        }
+        g_cdCount++;
+    }
+    g_cdInserted = 0;
     g_floppyCount = 0;
     while (g_floppyCount < MAX_FLOPPIES &&
            wbx_slot_name("floppy", g_floppyCount, g_floppyName[g_floppyCount],
@@ -779,7 +896,8 @@ static int chimera_init(void)
     if (!file_exists("slots") && file_exists("rom")) {
         /* a host without projects mounts one file as "rom" */
         if (looks_like_iso("rom")) {
-            snprintf(cdrom, sizeof cdrom, "rom");
+            snprintf(g_cdName[0], sizeof g_cdName[0], "rom");
+            g_cdCount = 1;
         } else {
             snprintf(hdd, sizeof hdd, "rom");
         }
@@ -788,8 +906,8 @@ static int chimera_init(void)
         snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s", hdd);
         return 0;
     }
-    if (cdrom[0] && file_size(cdrom) <= 0) {
-        snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s", cdrom);
+    if (cdrom2[0] && file_size(cdrom2) <= 0) {
+        snprintf(g_loadError, sizeof g_loadError, "error.file_unreadable" TEXT_ARG "%s", cdrom2);
         return 0;
     }
 
@@ -828,10 +946,19 @@ static int chimera_init(void)
     arg("-parallel"); arg("none");
     arg("-monitor"); arg("none");
     if (hdd[0]) {
-        add_disk("hd0", hdd, false, "ide.0");
+        add_disk("hd0", hdd, false, "ide.0", 0);
     }
-    if (cdrom[0]) {
-        add_disk("cd0", cdrom, true, "ide.1");
+    /* the first CD drive is the secondary IDE channel's master (the Q35's
+     * second SATA port); a project with a disc for the second drive has it
+     * too, empty if the project has no other CD */
+    if (g_cdCount || cdrom2[0]) {
+        add_disk("cd0", g_cdCount ? g_cdName[0] : NULL, true, "ide.1", 0);
+    }
+    /* the second CD drive: the secondary channel's slave on the 440FX, the
+     * third SATA port on the Q35 (a SATA port has one device). Only with a
+     * disc for it, so a project without one keeps the machine it had. */
+    if (cdrom2[0]) {
+        add_disk("cd1", cdrom2, true, q35 ? "ide.2" : "ide.1", q35 ? 0 : 1);
     }
     if (g_floppyCount) {
         /* the PC's own floppy controller (the machine makes one) */
@@ -845,7 +972,6 @@ static int chimera_init(void)
     if (strcmp(sound, "sb16") == 0 || strcmp(sound, "opl3") == 0) {
         arg("-device"); arg("chimera-opl3,audiodev=snd0");
     }
-    (void)q35;
 
     if (getenv("CHIMERA_PRINT_ARGS")) {
         for (int i = 0; i < g_argc; i++) {
@@ -856,7 +982,7 @@ static int chimera_init(void)
 
     qemu_init(g_argc, g_argv);
     release_and_retake_locks();
-    if (!open_floppies()) {
+    if (!open_floppies() || !open_cds()) {
         return 0;
     }
     find_memory();

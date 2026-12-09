@@ -16,7 +16,7 @@ table = src[src.index("static const ChimeraKey chimera_keys[] = {"):]
 table = table[:table.index("};")]
 keys = re.findall(r'\{ "(Key [A-Za-z0-9]+)", KEY_[A-Z0-9_]+ \}', table)
 assert len(keys) == len(set(keys)) and len(keys) > 90, len(keys)
-buttons = keys + ["Mouse Left", "Mouse Right", "Mouse Middle", "Reset", "Power", "Floppy Swap"]
+buttons = keys + ["Mouse Left", "Mouse Right", "Mouse Middle", "Reset", "Power", "Floppy Swap", "CD Swap"]
 
 # What Chimera's key configuration calls each key (its key_codes.inc), for the
 # default bindings; a key left out here is unbound by default.
@@ -91,7 +91,8 @@ for k in keys:
     binds[k] = host.get(n, "")
 for b, m, h, bind in (("Mouse Left", "l", "MLeft", "WMouse L"), ("Mouse Right", "r", "MRight", "WMouse R"),
                       ("Mouse Middle", "m", "MMid", "WMouse M"), ("Reset", "R", "Reset", ""),
-                      ("Power", "O", "Power", ""), ("Floppy Swap", "F", "FdSwap", "")):
+                      ("Power", "O", "Power", ""), ("Floppy Swap", "F", "FdSwap", ""),
+                      ("CD Swap", "C", "CdSwap", "")):
     mnemonics[b], headers[b], binds[b] = m, h, bind
 
 S = "It is part of the machine, so a movie needs the same value."
@@ -120,7 +121,7 @@ config = {
     "extensions": {".iso": "PC", ".img": "PC", ".qcow2": "PC", ".hdd": "PC", ".raw": "PC", ".ima": "PC", ".flp": "PC", ".vfd": "PC"},
     "input": {
         "name": "PC Keyboard and Mouse",
-        "_comment": "The order is the wire format (chimera_keys in waterbox/chimera-driver.c, then the mouse's buttons, Reset, Power and Floppy Swap); never reorder it. Wider than 64 buttons, so everything comes through SetButton. A key is held while its button is: the driver sends the PS/2 keyboard a press and a release at the frame boundaries where the level changes. The mouse axes are its movement during the frame, in the mouse's own counts.",
+        "_comment": "The order is the wire format (chimera_keys in waterbox/chimera-driver.c, then the mouse's buttons, Reset, Power, Floppy Swap and CD Swap); never reorder it. Wider than 64 buttons, so everything comes through SetButton. A key is held while its button is: the driver sends the PS/2 keyboard a press and a release at the frame boundaries where the level changes. The mouse axes are its movement during the frame, in the mouse's own counts.",
         "buttons": buttons,
         "mnemonics": mnemonics,
         "headers": headers,
@@ -167,7 +168,7 @@ with open(os.path.join(here, "waterbox.config"), "w") as f:
     f.write("\n")
 
 keybinds = {
-    "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset, Power and Floppy Swap are unbound.",
+    "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset, Power, Floppy Swap and CD Swap are unbound.",
     "AllTrollers": {config["input"]["name"]: binds},
     "AllTrollersAnalog": {config["input"]["name"]: {
         "Mouse X": {"Value": "RMouse X", "Mult": 1.0, "Deadzone": 0.0},

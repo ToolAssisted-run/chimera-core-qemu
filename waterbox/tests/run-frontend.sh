@@ -13,6 +13,10 @@
 #                   disk and a movie typing two keys and moving the mouse,
 #                   played by chimera-run: System RAM at the end is run-wbx's
 #                   with the same input
+#   engine:cdswap   a project of the CD test program's disk and two CDs made
+#                   here, and a movie pressing CD Swap twice, played by
+#                   chimera-run: System RAM at the end is run-wbx's, and the
+#                   program read disc A, then B, then A
 #   window:boot     the same project without its movie opened in Chimera's
 #                   window (--headless) and run by a Lua script: the first
 #                   MiB of System RAM is run-wbx's with no input
@@ -97,6 +101,51 @@ else
 		report engine:movie PASS "$frames frames of a movie typing A and Enter and moving the mouse: System RAM is run-wbx's"
 	else
 		report engine:movie FAIL "System RAM differs from run-wbx's ($work/movie.engine.ram)"
+	fi
+fi
+
+# ---- engine:cdswap --------------------------------------------------------------
+nasm -f bin -o "$work/cdtest.bin" "$root/tests/boot/cdtest.asm" || exit 2
+mkdir -p "$work/cd"
+python3 -c "b=open('$work/cdtest.bin','rb').read(); open('$work/cd/cdtest.img','wb').write(b+bytes(1048576-len(b)))"
+python3 "$here/make-iso.py" "$work/cd/discA.iso" CDTEST_A "A: test disc A" || exit 2
+python3 "$here/make-iso.py" "$work/cd/discB.iso" CDTEST_B "B: test disc B" || exit 2
+python3 - "$wb/waterbox.config" "$work" "$frames" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1])); work = sys.argv[2]; frames = int(sys.argv[3])
+inp = cfg["input"]; buttons = inp["buttons"]; mn = inp["mnemonics"]
+swap = buttons.index("CD Swap")
+held = lambda f: 100 <= f < 102 or 170 <= f < 172
+with open(f"{work}/cdswap.txt", "w") as t:
+    t.write(f"100 b{swap}=1\n102 b{swap}=0\n170 b{swap}=1\n172 b{swap}=0\n")
+with open(f"{work}/cdswap.movie.txt", "w") as m:
+    for f in range(frames):
+        cells = "".join(mn[name] if i == swap and held(f) else "." for i, name in enumerate(buttons))
+        m.write("|" + "".join("%5d," % 0 for _ in inp["axes"]) + cells + "|\n")
+PY
+cdargs=()
+for f in $firmware; do cdargs+=(--mount "/$f=$root/extern/qemu/pc-bios/$f"); done
+printf '{"hdd": ["cdtest.img"], "cdrom": ["discA.iso", "discB.iso"]}\n' > "$work/cd/slots"
+"$runwbx" "$wbx" "${cdargs[@]}" --mount slots="$work/cd/slots" --mount cdtest.img="$work/cd/cdtest.img" \
+	--mount discA.iso="$work/cd/discA.iso" --mount discB.iso="$work/cd/discB.iso" \
+	--frames "$frames" --ram-out "$work/cdswap.box.ram" --input "$work/cdswap.txt" > "$work/cdswap.box.log" 2>&1
+if ! "$crun" --new-project "$work/cd/cdswap.chimeraProject" "$package" --file hdd="$work/cd/cdtest.img" \
+	--file cdrom="$work/cd/discA.iso" --file cdrom="$work/cd/discB.iso" --movie "$work/cdswap.movie.txt" \
+	> "$work/cdswap.new-project.log" 2>&1; then
+	report engine:cdswap FAIL "no project made ($work/cdswap.new-project.log)"
+else
+	timeout 900 "$crun" --project "$work/cd/cdswap.chimeraProject" "$package" --frames "$frames" \
+		--dump "System RAM=$work/cdswap.engine.ram" > "$work/cdswap.engine.log" 2>&1
+	seen=$(python3 -c "import sys; r=open(sys.argv[1],'rb').read(); print(r[0x610:0x610+r[0x608]].decode('latin-1'))" \
+		"$work/cdswap.engine.ram" 2>/dev/null)
+	if [ ! -s "$work/cdswap.engine.ram" ]; then
+		report engine:cdswap FAIL "chimera-run wrote no RAM ($work/cdswap.engine.log)"
+	elif ! cmp -s "$work/cdswap.engine.ram" "$work/cdswap.box.ram"; then
+		report engine:cdswap FAIL "System RAM differs from run-wbx's ($work/cdswap.engine.ram)"
+	elif [ "$seen" != "ABA" ]; then
+		report engine:cdswap FAIL "the program read the discs '$seen', not ABA"
+	else
+		report engine:cdswap PASS "$frames frames of a movie pressing CD Swap twice: System RAM is run-wbx's, and the program read disc A, then B, then A"
 	fi
 fi
 

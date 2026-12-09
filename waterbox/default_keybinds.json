@@ -1,5 +1,5 @@
 {
-  "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset, Power and Floppy Swap are unbound.",
+  "_comment": "Default bindings: every key of the PC's keyboard on the same key of the host's, the mouse's buttons and movement on the host mouse. The 102nd key (between left Shift and Z on European keyboards), Reset, Power, Floppy Swap and CD Swap are unbound.",
   "AllTrollers": {
     "PC Keyboard and Mouse": {
       "Key Escape": "Escape",
@@ -112,7 +112,8 @@
       "Mouse Middle": "WMouse M",
       "Reset": "",
       "Power": "",
-      "Floppy Swap": ""
+      "Floppy Swap": "",
+      "CD Swap": ""
     }
   },
   "AllTrollersAnalog": {

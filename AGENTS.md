@@ -33,6 +33,8 @@ The product is one file, `qemu.chimeraCore`. Every step is explained in
   rest of what the package declares. `licenses/` - licence texts the package
   carries that QEMU's tree does not have.
 - `tests/boot/inputtest.asm` - the test program (a boot sector).
+- `tests/boot/cdtest.asm` - the CD drives' test program, and
+  `waterbox/tests/make-iso.py`, which makes the small test discs it reads.
 
 ## Commands, in order
 

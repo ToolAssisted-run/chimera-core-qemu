@@ -77,7 +77,8 @@ After changing the key table in `chimera-driver.c` or a setting, run
 
 `run-gate.sh` builds `build/run-wbx` (the sandbox runner) when it is missing
 or older than its source, assembles `tests/boot/inputtest.asm` into a 1 MiB
-hard disk image, and runs its legs in `build/gate/<leg>`. With
+hard disk image (and `tests/boot/cdtest.asm` into another, with three small
+test discs made by `waterbox/tests/make-iso.py`), and runs its legs in `build/gate/<leg>`. With
 `QEMU_DOS_ISO=<FD14LIVE.iso>` and `QEMU_LINUX_ISO=<Core-current.iso>` it also
 boots those CDs for `QEMU_FRAMES_REAL` frames (default 1800) in both builds.
 

@@ -441,3 +441,92 @@ the hard disk with a movie typing and moving the mouse (240 frames, 5 s),
 from two floppies with a swap (240 frames, 3 s), and TinyCore 17 from its
 CD (3600 frames, 23 s on the VM, 33 s on Linux). Chimera's window was not
 run on Windows (no Qt for Windows is built here). Not run on macOS.
+
+## Several CDs and a second CD drive (2026-12-09)
+
+Issue ToolAssisted-run/chimera#760: a game on two or more CDs could not be
+installed, because a project held one CD image. The owner decided on
+2026-12-09 to build it now (user-decided, 2026-12-09).
+
+- **The `cdrom` slot takes up to 16 images**, as the `floppy` slot does. The
+  first is in the first CD drive at power-on; the new **CD Swap** button (the
+  last button, after Floppy Swap, so the order of the others is unchanged)
+  puts the next one in, and after the last the first again. Which disc is in
+  the drive is machine memory, so a savestate puts its own disc back.
+- **What the guest sees.** A swap is what a person changing a disc does, at
+  the frame boundary: the tray opens, the disc comes out, the next goes in,
+  the tray closes (`qmp_eject` with force, `blk_insert_bs`,
+  `qmp_blockdev_close_tray`: the steps of QEMU's own `change` command). QEMU's
+  ATAPI drive then answers the guest's next command NOT READY (medium not
+  present) and the one after UNIT ATTENTION (medium may have changed), and
+  GET EVENT STATUS NOTIFICATION reports new media; DOS, Windows and Linux CD
+  drivers look for exactly these. A tray the guest locked is opened anyway:
+  the button is the person's hand, and a press that did nothing would be a
+  movie input with no effect.
+- **Every image stays open for the machine's whole life.** The first is
+  opened by `-drive` as before; the others are opened at power-on beside it,
+  and the first is held too, so taking a disc out never closes it. That is
+  needed, not only convenient: the hard disk's overlay can keep a sector as a
+  mirror of a CD's sector (`chimera-disk.c`) and reads it from that CD's node
+  later, whichever disc is in the drive by then.
+- **A second CD drive** (the secondary IDE channel's slave on the 440FX, the
+  third SATA port on the Q35) exists only when the new `cdrom2` slot holds a
+  disc. The slot is offered once the project has a CD (`exposedWhen`). It has
+  one image and no swap button: it is for installers that want two drives,
+  which is rare, and it cost one slot and one `-device`. (chosen by the
+  contributor building it)
+- **Existing projects keep their machine.** A project with one CD (or none)
+  gives QEMU the same arguments as before; the new code runs only with two
+  CDs or a disc in the second drive.
+
+The test program `tests/boot/cdtest.asm` talks to both drives of the
+secondary IDE channel as a CD driver does (ATAPI packets by programmed I/O):
+on every BIOS tick TEST UNIT READY, REQUEST SENSE when that fails, and when
+it succeeds the volume descriptor, the root directory and the first byte of
+MARKER.TXT. It keeps what it found at 0x600 and 0x640. The discs are made by
+`waterbox/tests/make-iso.py` (ISO 9660, one file, every date 2000-01-01, so
+the same arguments give the same bytes).
+
+New legs:
+
+- `cdrom` (test script): the program reads disc A; CD Swap at frames 100 and
+  170 makes the drive answer NOT READY once and UNIT ATTENTION once each
+  time (2 and 2, against 0 and 0 without the swaps), and the program reads B,
+  then A again. Native == sandbox; the frames before the first swap are the
+  run without it; a state saved and loaded around every frame, and one saved
+  at frame 135 and loaded by another process, give the straight run's frames
+  and RAM. A project with a disc in the second drive has a slave that reads
+  disc C while the master reads A; without it there is no slave.
+- `engine:cdswap` (frontend test): a project made by `chimera-run
+  --new-project` from the program's disk and two discs, with a movie
+  pressing CD Swap twice, played by `chimera-run`: System RAM after 240
+  frames is run-wbx's, and the program read A, B, A.
+
+Negative controls (2026-12-09), each built and run once: with the disc
+changed under the guest without the tray, the program still read A, B, A but
+the drive never answered NOT READY or UNIT ATTENTION (0 and 0), and `cdrom`
+failed; with which disc is in the drive kept in memory no savestate carries
+(`CHIMERA_INVISIBLE`), the process that loaded the state at frame 135 put the
+wrong disc in at the second swap and `cdrom` failed, while the state saved
+and loaded around every frame passed, which is what that part cannot see;
+with the button doing nothing, `engine:cdswap` failed (the program read only
+A). Every other leg passed under each break.
+
+**Existing projects keep their machine.** The published package (nightly
+2026-12-07, b5a11d4) and this one, run by run-wbx on the same projects:
+every frame's picture, machine time and sound, RAM every 60 frames and
+System RAM at the end the same for the test program's hard disk with typing
+and the mouse (240 frames), two floppies with a swap (240), the hard disk
+with TinyCore 17's CD in the drive (600), TinyCore booting from its CD (3600)
+and the same on the Q35 (2400).
+
+**Linux sees the change** (TinyCore 17, local only, not in CI): booted from
+the first drive with two test discs after it and a third disc in the second
+drive, CD Swap at frame 3100 and 3600 and commands typed after each. `mount
+/dev/sr0` then `cat` printed disc A's MARKER.TXT after the first swap and disc
+B's after the second (with the old mount taken down), and `/dev/sr1` showed
+disc C. The same on the 440FX (IDE) and the Q35 (SATA); native == sandbox
+over 4700 frames, and a state saved at frame 3400 and loaded by another
+process ran on as the straight run did, on both. Windows was not tried: no
+Windows disc was used here, so that Windows notices the new disc rests on
+its drivers asking what Linux's do.

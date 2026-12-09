@@ -226,6 +226,71 @@ PY
 	fi
 fi
 
+# 3d. the CD drives: the test program (tests/boot/cdtest.asm, from the hard
+# disk) asks both drives of the secondary IDE channel what a CD driver asks,
+# every BIOS tick, and keeps what it found at 0x600 (the first drive) and
+# 0x640 (the second). Three small discs made here, each with its own
+# MARKER.TXT. CD Swap is pressed at frames 100 and 170: A, then B, then A.
+cdtest="$gate/shared/cdtest.img"
+nasm -f bin -o "$gate/shared/cdtest.bin" "$root/tests/boot/cdtest.asm" || { echo "nasm failed" >&2; exit 2; }
+python3 -c "b=open('$gate/shared/cdtest.bin','rb').read(); open('$cdtest','wb').write(b+bytes(1048576-len(b)))"
+for x in A B C; do
+	python3 "$here/tests/make-iso.py" "$gate/shared/disc$x.iso" "CDTEST_$x" "$x: test disc $x" || exit 2
+done
+d="$gate/cdrom"; prepare "$d" hdd "$cdtest"
+for x in A B C; do ln -s "$gate/shared/disc$x.iso" "$d/disc$x.iso"; done
+printf '{"hdd": ["cdtest.img"], "cdrom": ["discA.iso", "discB.iso"]}\n' > "$d/slots"
+CDSWAP=$(button "CD Swap")
+printf '100 b%s=1\n102 b%s=0\n170 b%s=1\n172 b%s=0\n' "$CDSWAP" "$CDSWAP" "$CDSWAP" "$CDSWAP" > "$d/input.txt"
+native_run "$d" "$frames" a "$d/input.txt"
+mv "$d/slots" "$d/slots.two"
+printf '{"hdd": ["cdtest.img"], "cdrom": ["discA.iso"], "cdrom2": ["discC.iso"]}\n' > "$d/slots"
+sandbox_run "$d" "$frames" drives "" --ram-out "$d/drives.ram"
+mv "$d/slots.two" "$d/slots"
+sandbox_run "$d" "$frames" w "$d/input.txt" --ram-out "$d/w.ram"
+sandbox_run "$d" "$frames" noswap "" --ram-out "$d/noswap.ram"
+sandbox_run "$d" "$frames" rr "$d/input.txt" --rerecord --ram-out "$d/rr.ram"
+sandbox_run "$d" 135 first "$d/input.txt" --save-at 135 --state-file "$d/half.st"
+sandbox_run "$d" "$((frames - 135))" second "$d/input.txt" --load "$d/half.st" --ram-out "$d/second.ram"
+if ! frames_ran "$d/w.log" "$frames" || ! frames_ran "$d/a.log" "$frames" || ! frames_ran "$d/drives.log" "$frames"; then
+	FAIL "cdrom - a run did not finish ($d)"
+elif ! cmp -s "$d/a.log" "$d/w.log"; then
+	FAIL "cdrom - native and sandbox differ ($d/a.log, $d/w.log)"
+else
+	python3 - "$d" "$frames" <<'PY2'
+import struct, sys
+d, frames = sys.argv[1], int(sys.argv[2])
+def drive(ram, at):
+    marker, result, nr, ua, reads, n = struct.unpack_from("<BBHHHB", ram, at)
+    return {"marker": chr(marker) if marker else "-", "result": result, "notready": nr,
+            "unitattention": ua, "reads": reads, "seen": ram[at + 16:at + 16 + n].decode("latin-1")}
+ram = {t: open(f"{d}/{t}.ram", "rb").read() for t in ("w", "noswap", "rr", "second", "drives")}
+w, n, two = drive(ram["w"], 0x600), drive(ram["noswap"], 0x600), drive(ram["drives"], 0x640)
+log = lambda t: [l.split()[3] for l in open(f"{d}/{t}.log")]
+before = log("w")[:100] == log("noswap")[:100]
+after = log("w")[100:] != log("noswap")[100:]
+rr = open(f"{d}/rr.log").read() == open(f"{d}/w.log").read() and ram["rr"] == ram["w"]
+tail = open(f"{d}/w.log").readlines()[135:]
+session = open(f"{d}/second.log").readlines() == tail and ram["second"] == ram["w"]
+print(f"  with the swaps: {w}")
+print(f"  without:        {n}")
+print(f"  second drive:   {two}; the first drive then: {drive(ram['drives'], 0x600)['seen']}; "
+      f"no second drive without its disc: {drive(ram['w'], 0x640)['result'] == 0xFF}")
+print(f"  frames before the first swap the same: {before}; after it different: {after}; "
+      f"rerecord == straight: {rr}; state saved at 135, loaded in another process: {session}")
+ok = (w["seen"] == "ABA" and w["marker"] == "A" and w["notready"] == n["notready"] + 2
+      and w["unitattention"] == n["unitattention"] + 2 and n["seen"] == "A"
+      and two["seen"] == "C" and drive(ram["drives"], 0x600)["seen"] == "A"
+      and drive(ram["w"], 0x640)["result"] == 0xFF and before and after and rr and session)
+sys.exit(0 if ok else 1)
+PY2
+	if [ $? -eq 0 ]; then
+		PASS "cdrom - native == sandbox; the program reads disc A, and after each CD Swap the drive answers NOT READY, then UNIT ATTENTION, then reads the next disc (A, B, A); the same through a savestate around every frame and one loaded by another process; a disc for the second drive gives a second drive"
+	else
+		FAIL "cdrom - the drives are not what the program should see ($d)"
+	fi
+fi
+
 # 4. a savestate saved and loaded around every frame changes nothing
 d="$gate/rerecord"; prepare "$d" hdd "$disk"
 sandbox_run "$d" "$frames" rr "$input" --rerecord
