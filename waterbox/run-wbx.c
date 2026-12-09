@@ -99,10 +99,13 @@ static uint64_t fnv1a(const void *p, size_t n)
 
 typedef struct { long frame; char kind; int index, value; } InputLine;
 
+/* the mmap arena of waterbox.config's memoryLayoutMiB */
+#define MMAP_MIB 6144
+
 int main(int argc, char **argv)
 {
     const char *wbx = 0, *inputPath = 0, *logPath = 0, *ramOut = 0, *videoOut = 0;
-    const char *stateOut = 0, *stateFile = 0, *loadPath = 0, *audioOut = 0;
+    const char *stateOut = 0, *stateFile = 0, *loadPath = 0, *audioOut = 0, *layoutArg = 0;
     const char *mounts[64];
     int nmounts = 0;
     long frames = 60, ramEvery = 0, saveAt = -1;
@@ -113,6 +116,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--mount") && i + 1 < argc && nmounts < 64) mounts[nmounts++] = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = strtol(argv[++i], 0, 0);
         else if (!strcmp(argv[i], "--input") && i + 1 < argc) inputPath = argv[++i];
+        else if (!strcmp(argv[i], "--layout") && i + 1 < argc) layoutArg = argv[++i];
         else if (!strcmp(argv[i], "--framelog") && i + 1 < argc) logPath = argv[++i];
         else if (!strcmp(argv[i], "--ramhash-every") && i + 1 < argc) ramEvery = strtol(argv[++i], 0, 0);
         else if (!strcmp(argv[i], "--ram-out") && i + 1 < argc) ramOut = argv[++i];
@@ -155,14 +159,28 @@ int main(int argc, char **argv)
 
     FILE *wf = fopen(wbx, "rb");
     if (!wf) { fprintf(stderr, "cannot open %s\n", wbx); return 1; }
-    /* waterbox.config's memoryLayoutMiB, in the same order */
+    /* waterbox.config's memoryLayoutMiB, in the same order; --layout
+     * <sbrk>,<sealed>,<invisible>,<plain>,<mmap> in MiB gives another (the
+     * test script's leg that runs the memory out on purpose) */
     mb_memory_layout_template layout = {
-        512u << 20,  /* sbrk: glib, the overlay's chunks */
-        16u << 20,   /* sealed */
-        320u << 20,  /* invisible: the 256 MiB of translated code, and room */
-        256u << 20,  /* plain */
-        1792u << 20, /* mmap: the machine's RAM (up to 1 GiB), coroutine stacks */
+        (uintptr_t)512 << 20,   /* sbrk: glib */
+        (uintptr_t)16 << 20,    /* sealed */
+        (uintptr_t)320 << 20,   /* invisible: the 256 MiB of translated code, and room */
+        (uintptr_t)256 << 20,   /* plain */
+        (uintptr_t)MMAP_MIB << 20, /* mmap: RAM, coroutine stacks, the disk's writes */
     };
+    if (layoutArg) {
+        unsigned long m[5];
+        if (sscanf(layoutArg, "%lu,%lu,%lu,%lu,%lu", &m[0], &m[1], &m[2], &m[3], &m[4]) != 5) {
+            fprintf(stderr, "bad --layout %s\n", layoutArg);
+            return 2;
+        }
+        layout.sbrk_size = (uintptr_t)m[0] << 20;
+        layout.sealed_size = (uintptr_t)m[1] << 20;
+        layout.invis_size = (uintptr_t)m[2] << 20;
+        layout.plain_size = (uintptr_t)m[3] << 20;
+        layout.mmap_size = (uintptr_t)m[4] << 20;
+    }
     freader fr = { wf };
     mb_return r;
     wbx_create_host(&layout, "core.wbx", file_read, (uintptr_t)&fr, &r);

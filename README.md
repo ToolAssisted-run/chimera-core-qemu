@@ -22,7 +22,7 @@ images, or any of them together; the Floppy Swap and CD Swap buttons change
 the floppy or the CD in the drive, for a game on several discs. A disc in the
 "Second CD drive" slot gives the machine a second CD drive, for an installer
 that wants two. The files are never written: what the guest writes to its disks is
-kept in the machine's memory and saved with every savestate. The firmware (SeaBIOS and
+kept in the machine's memory (up to about 5 GiB of it) and saved with every savestate. The firmware (SeaBIOS and
 the VGA BIOS, both free) is in the package; you bring nothing else.
 
 The settings are the machine: the chipset (440FX or Q35), the processor
@@ -50,7 +50,7 @@ The test script builds its own test disks from a small program that draws
 what the keyboard and the mouse do and plays the speaker, the OPL3 and the
 Sound Blaster (`tests/boot/inputtest.asm`), so it needs no other content: two
 native runs, native against the sandbox, the input, the sound, a floppy boot
-and swap, CD swaps and a second CD drive (`tests/boot/cdtest.asm`), savestates around every frame and across processes, then the
+and swap, CD swaps and a second CD drive (`tests/boot/cdtest.asm`), savestates around every frame and across processes, 160 MiB written to the hard disk and read back, and a disk that fills the core's memory (`tests/boot/disktest.asm`), then the
 package through `chimera-run` and Chimera's window. With `QEMU_DOS_ISO` (a FreeDOS live CD)
 and `QEMU_LINUX_ISO` (a small Linux CD) it also compares a real system's
 boot. What was measured, and why each choice was made, is in

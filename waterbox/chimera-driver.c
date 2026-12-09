@@ -751,11 +751,35 @@ static const char *floppy_drive_type(const char *file)
     return "144";
 }
 
+#ifdef CHIMERA_GUEST
+/* GLib's fatal errors (a failed g_malloc among them) end the core with an
+ * abort, after saying what went wrong. GLib's own way out is a breakpoint
+ * instruction, which the sandbox does not report as the core's death: on
+ * Windows it took Chimera down with the core (issue 761). With an abort the
+ * sandbox says "the core aborted" and passes on the message. */
+static void chimera_glib_fatal(const gchar *domain, GLogLevelFlags level,
+                               const gchar *message, gpointer opaque)
+{
+    (void)level;
+    (void)opaque;
+    fprintf(stderr, "%s%s%s\n", domain ? domain : "", domain ? ": " : "", message);
+    fflush(stderr);
+    abort();
+}
+#endif
+
 static int chimera_init(void)
 {
     char buf[64];
     g_loadError[0] = '\0';
     setlocale(LC_NUMERIC, "C");
+#ifdef CHIMERA_GUEST
+    {
+        const GLogLevelFlags fatal = G_LOG_LEVEL_ERROR | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION;
+        g_log_set_handler(NULL, fatal, chimera_glib_fatal, NULL);
+        g_log_set_handler("GLib", fatal, chimera_glib_fatal, NULL);
+    }
+#endif
 
     /* the machine: the chipset QEMU 11.1 builds, by its versioned name so a
      * later QEMU's defaults never change a movie's machine */

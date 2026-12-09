@@ -79,7 +79,8 @@ and a mouse, a hard disk or CD image as the user's file, and SeaBIOS.
   frame, as two axes. Reset and Power (the ACPI button) are buttons.
 - **Disks**: an image is opened read-only through `chimera-disk` (the xemu
   core's overlay without its pacing); every write goes into the machine's
-  memory. Raw and qcow2 images; one hard disk (IDE primary master) and one
+  memory, in slabs of its own in the mmap arena (see "The disk's writes, kept
+  in memory", 2026-12-09). Raw and qcow2 images; one hard disk (IDE primary master) and one
   CD drive (secondary master). No floppy yet (see "Not done").
 
 ## How the machine keeps time
@@ -530,3 +531,89 @@ over 4700 frames, and a state saved at frame 3400 and loaded by another
 process ran on as the straight run did, on both. Windows was not tried: no
 Windows disc was used here, so that Windows notices the new disc rests on
 its drivers asking what Linux's do.
+
+## The disk's writes, kept in memory (2026-12-09, issue 761)
+
+Issue 761: installing Windows XP at 500 MHz and 256 MiB, then the East Asian
+and complex-script language files from Control Panel, stopped the core with
+miniBox's "arena exhausted", and on Windows took Chimera down with it. The
+greenzone (Chimera's stored frames) had nothing to do with it: the arena is
+the core's own memory, the mmap part of `memoryLayoutMiB`.
+
+**What happened.** Every sector the guest writes is kept in the machine's
+memory (`chimera-disk`, which never writes the image). A chunk of 64 KiB got
+its bytes from `g_malloc0`, so the writes lived on musl's heap: they filled
+its 512 MiB brk part, and musl then grew the heap with mmap'd pieces whose
+size doubles each time. With the reporter's project replayed and the
+language files installed by keyboard from the desktop it reached, the old
+core asked for a piece of 512 MiB when the arena had 402 MiB free in pieces
+of at most 385 MiB, the same numbers as the reporter's log. GLib's failed
+allocation ends in a breakpoint instruction, which the sandbox does not take
+as the core's death: on Linux the whole `chimera-run` died of SIGTRAP, and on
+Windows Chimera itself.
+
+**What changed.**
+
+- The overlay's bytes are carved from slabs of 32 MiB mapped from the arena,
+  in order, never given back (the overlay only grows). No doubling pieces,
+  and a slab's pages stay the sandbox's fresh zero pages until a sector in
+  them is written, so a sector never written costs no memory and is in no
+  savestate (`g_malloc0` wrote all 64 KiB of a chunk at once).
+- A whole sector of zeros is kept as "zeros", with no bytes.
+- The mmap arena is 6144 MiB, was 1792. The rest of the layout is as it was;
+  the brk heap now holds GLib and QEMU's own allocations only.
+- When the slabs cannot be had, the core says so and ends:
+  "The machine's hard disk writes kept in memory reached N MiB, and the core
+  has no memory left for more. A savestate from before this still loads." It
+  does not refuse the write instead: a disk that fails writes would be a
+  machine that lies to its guest.
+- GLib's fatal errors end the core with an abort after saying the message
+  (`chimera_glib_fatal` in the driver), which the sandbox reports as the
+  core's death with its words, instead of a breakpoint that killed the
+  frontend.
+
+**Why this and not the others.** A larger arena alone would have kept musl's
+doubling: its next pieces were 512 MiB and then 1 GiB, wasted until written.
+An arena holding the disk at its own offsets would need an arena as large as
+any image a project might bring. Keeping one copy of sectors written twice
+(deduplication) would hash every write for a gain nobody measured; not done.
+What a guest wrote is the machine, so it is in every whole savestate whatever
+the layout: that does not change here, and the slabs make it a little smaller.
+
+**The size.** 6144 MiB holds the machine's RAM (up to 1 GiB), QEMU's own and
+about 5 GiB of written disk at 1 GiB of RAM, so the reporter's 4 GB disk fits
+written end to end. Address space costs nothing until used; miniBox's
+bookkeeping is about 40 bytes a page of the block, measured as 43 MB more
+peak memory for run-wbx, and a whole savestate's two page arrays grow from
+1.5 to 3.7 MB. On Windows a block over 4 GiB is made of pieces (miniBox),
+as the PS3 core's is.
+
+Measured (jaffanator01, chimera-dev; the reporter's project, the published
+package b5a11d45 against this one, the same CD image and blank disk by hash):
+
+| | published core | this core |
+|---|---|---|
+| savestate at frame 62000 | 1.14 GB | 998 MB |
+| savestate at the movie's end (105198) | 1.61 GB (frame 105000) | 1.58 GB |
+| the language files installed from there | arena exhausted, SIGTRAP, about 3200 to 6200 frames in | done; savestate 1.86 GB; 1280 MiB of overlay chunks said |
+| then Yes to the restart it asks for | - | back at the desktop with the language bar, 7029 frames on; savestate 1.85 GB |
+
+The rows for this core were measured from savestates of a build before the
+second CD drive (#760) was merged; after the merge the same core ran the
+whole movie, the language files and the restart in one run from frame 0
+(128717 frames, 62 minutes on a loaded machine): the same picture at the
+restart question, the desktop after, savestate 1.85 GB.
+
+The disk test program (`tests/boot/disktest.asm`, 160 MiB) in run-wbx with
+the old arena and the new: 19.5 to 20.5 s for 600 frames either way, peak
+memory 307 MB and 351 MB.
+
+The test script has two new legs. disk:writes writes 160 MiB (every eighth
+sector zeros), reads four sectors back, native == sandbox, and a state saved
+a quarter of the way and loaded in another process reads them back too.
+disk:full gives run-wbx a 256 MiB arena (`--layout`) and 600 MiB to write,
+and wants the core's words. On Windows 11 Home in a KVM VM, `chimera-run.exe`
+ran the 160 MiB program as a project with this package (a block over 4 GiB,
+so made of pieces there): 'P', and System RAM byte for byte Linux's. Broken on purpose: with the overlay on the heap
+again, disk:full fails (the core dies with GLib's message and no word of the
+disk); with every whole sector taken for zeros, disk:writes reads back 'F'.

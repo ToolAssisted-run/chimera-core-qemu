@@ -26,6 +26,8 @@
 #include "system/runstate.h"
 #include "qobject/qdict.h"
 #include "qapi/error.h"
+#include "qemu/cutils.h"
+#include <sys/mman.h>
 
 /* cow=on keeps every write in an in-memory overlay and never touches the
  * underlying file: the image stays pristine on disk, the written state lives
@@ -83,11 +85,57 @@ static unsigned recent_next;
 /* where the copy will most likely continue: just past the last match */
 static struct { BlockDriverState *bs; int64_t next; } copy_cursor;
 
+/* Where the overlay's bytes live (issue 761). Not on the heap: a chunk's 64
+ * KiB came from g_malloc0, so an installer's gigabyte of writes filled musl's
+ * 512 MiB brk heap and then grew it in mmap'd pieces that double each time,
+ * until one piece of 512 MiB found no room in a sandbox with 400 MiB free.
+ * Here a chunk's bytes are carved from slabs of SLAB bytes mapped from the
+ * sandbox's mmap arena, in order, and never given back (the overlay only
+ * grows). A slab's pages are the sandbox's fresh zero pages until a sector is
+ * written, so a sector never written costs no memory and is in no savestate,
+ * where g_malloc0 wrote the whole 64 KiB at once. The slabs, the cursor and
+ * the count are machine memory like the chunks, so a savestate takes them
+ * back together. */
+#define SLAB (32u << 20)
+static guint8 *slab_next, *slab_end;
+static uint64_t overlay_chunks;     /* chunks with bytes of their own */
+static uint64_t overlay_said;       /* the last 256 MiB mark the log was told of */
+
+static guint8 *cow_data_alloc(void)
+{
+    if (slab_next == NULL || slab_end - slab_next < COW_CHUNK) {
+        void *p = mmap(NULL, SLAB, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            /* Said in words, then ended: the machine cannot go on without the
+             * write it is making, and a write refused would be a disk that
+             * lies to the guest. A savestate from before this still loads. */
+            fprintf(stderr, "The machine's hard disk writes kept in memory reached %"
+                    PRIu64 " MiB, and the core has no memory left for more. "
+                    "A savestate from before this still loads.\n",
+                    overlay_chunks * COW_CHUNK >> 20);
+            fflush(stderr);
+            abort();
+        }
+        slab_next = p;
+        slab_end = slab_next + SLAB;
+    }
+    guint8 *d = slab_next;
+    slab_next += COW_CHUNK;
+    overlay_chunks++;
+    const uint64_t mib = overlay_chunks * COW_CHUNK >> 20;
+    if (mib >= overlay_said + 256) {
+        overlay_said = mib - mib % 256;
+        fprintf(stderr, "chimera-disk: %" PRIu64 " MiB of the hard disk's writes kept in memory\n", overlay_said);
+    }
+    return d;
+}
+
 static void cow_chunk_free(gpointer p)
 {
-    CowChunk *c = p;
-    g_free(c->data);
-    g_free(c);
+    /* the chunk's bytes stay in their slab: an overlay is dropped only with
+     * the machine */
+    g_free(p);
 }
 
 static void remember_read(BlockDriverState *bs, int64_t offset, int64_t bytes)
@@ -193,7 +241,7 @@ cow_sector_materialise(BlockDriverState *bs, CowChunk *c, int64_t chunk_idx, int
         return 0;
     }
     if (!c->data) {
-        c->data = g_malloc0(COW_CHUNK);
+        c->data = cow_data_alloc();
     }
     int ret = cow_sector_read(bs, c, chunk_idx, s, c->data + s * COW_SECTOR);
     if (ret < 0) {
@@ -328,6 +376,9 @@ cow_write(BlockDriverState *bs, int64_t offset, int64_t bytes, const guint8 *buf
         if (mirror) {
             c->src = src;
             c->sector[s] = src_offset + done;
+        } else if (whole && buffer_is_zero(buf + done, COW_SECTOR)) {
+            /* a sector of zeros is said, not held: it reads back the same */
+            c->sector[s] = SRC_ZERO;
         } else {
             int ret = cow_sector_materialise(bs, c, ci, s);
             if (ret < 0) {

@@ -315,6 +315,56 @@ else
 	FAIL "savestate:session - the loaded run differs from the straight one ($d/second.log)"
 fi
 
+# ---- the hard disk's writes, kept in memory (issue 761) ----------------------
+# tests/boot/disktest.asm writes MIB mebibytes from LBA 2048 on, every eighth
+# sector zeros, reads four sectors back and leaves 'P' (or 'F', or 'E') at
+# 0000:0500 with the count of sectors written at 0000:0504.
+# result <ram file>: "<letter> <sectors written>"
+result() { python3 -c "import sys,struct; b=open(sys.argv[1],'rb').read(); print(chr(b[0x500]), struct.unpack_from('<I', b, 0x504)[0])" "$1" 2>/dev/null; }
+# a sparse disk of 1 GiB starting with the program, assembled for <MiB>
+disktest() { # disktest <MiB> <image>
+	nasm -f bin -DMIB="$1" -o "$2.bin" "$root/tests/boot/disktest.asm" || return 1
+	python3 -c "import sys; f=open(sys.argv[2],'wb'); f.write(open(sys.argv[1],'rb').read()); f.truncate(1 << 30)" "$2.bin" "$2"
+}
+dsettings='{"ramMiB": "16", "portAccessNs": 0}'
+dframes=600
+
+# 6. 160 MiB written and read back, native == sandbox, and a state saved half
+# way and loaded in another process holds what was written before it
+d="$gate/diskwrites"; mkdir -p "$gate/shared"
+if disktest 160 "$gate/shared/disk160.img"; then
+	prepare "$d" hdd "$gate/shared/disk160.img" "$dsettings"
+	( cd "$d" && env CHIMERA_FRAMES="$dframes" CHIMERA_FRAMELOG=a.log CHIMERA_RAMHASH_EVERY=60 CHIMERA_RAM_OUT=a.ram "$native" > a.out 2>&1 )
+	sandbox_run "$d" "$dframes" w "" --ram-out "$d/w.ram"
+	half=$((dframes / 4))
+	sandbox_run "$d" "$half" first "" --save-at "$half" --state-file "$d/q.st"
+	sandbox_run "$d" "$((dframes - half))" second "" --load "$d/q.st" --ram-out "$d/second.ram"
+	na="$(result "$d/a.ram")" wa="$(result "$d/w.ram")" sa="$(result "$d/second.ram")"
+	if [ "$na" = "P 327680" ] && [ "$wa" = "P 327680" ] && [ "$sa" = "P 327680" ] && cmp -s "$d/a.log" "$d/w.log" \
+		&& tail -n "$((dframes - half))" "$d/w.log" | cmp -s - "$d/second.log"; then
+		PASS "disk:writes - 160 MiB written (one sector in eight zeros) and four sectors read back as written, native == sandbox on every frame; a state saved after frame $half, loaded by another process, reads them back too"
+	else
+		FAIL "disk:writes - native '$na', sandbox '$wa', after a load '$sa' (want P 327680), logs $(cmp -s "$d/a.log" "$d/w.log" && echo same || echo differ) ($d)"
+	fi
+else
+	FAIL "disk:writes - nasm could not assemble tests/boot/disktest.asm"
+fi
+
+# 7. a sandbox whose memory runs out under the disk's writes says so in words:
+# a 256 MiB arena (16 MiB of it RAM) and 600 MiB to write
+d="$gate/diskfull"
+if disktest 600 "$gate/shared/disk600.img"; then
+	prepare "$d" hdd "$gate/shared/disk600.img" "$dsettings"
+	sandbox_run "$d" "$dframes" w "" --layout 64,16,320,256,256 --ram-out "$d/w.ram"
+	if grep -q "the core aborted" "$d/w.out" && grep -q "hard disk writes kept in memory reached [0-9]* MiB, and the core has no memory left" "$d/w.out"; then
+		PASS "disk:full - out of memory under 600 MiB of writes, the core stops saying so: $(grep -o "reached [0-9]* MiB" "$d/w.out" | head -1)"
+	else
+		FAIL "disk:full - the core did not stop with the message ($d/w.out: $(tail -c 300 "$d/w.out" | tr '\n' ' '))"
+	fi
+else
+	FAIL "disk:full - nasm could not assemble tests/boot/disktest.asm"
+fi
+
 # ---- free systems, outside the repository -----------------------------------
 real="${QEMU_FRAMES_REAL:-1800}"
 real_leg() { # real_leg <name> <iso> <settings>
