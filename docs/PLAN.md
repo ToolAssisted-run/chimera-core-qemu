@@ -617,3 +617,96 @@ ran the 160 MiB program as a project with this package (a block over 4 GiB,
 so made of pieces there): 'P', and System RAM byte for byte Linux's. Broken on purpose: with the overlay on the heap
 again, disk:full fails (the core dies with GLib's message and no word of the
 disk); with every whole sector taken for zeros, disk:writes reads back 'F'.
+
+## Export Save Data: the hard disk (2026-12-10, issue 788)
+
+Issue 788 asked for a way to take what the machine wrote to its hard disk
+out of Chimera, for example to keep an installed system or move it to
+another project.
+
+**What it writes (user-decided, 2026-12-10).** Emulator > Export Save Data
+writes the hard disk the project attached, with everything the machine wrote
+to it, in the image's own format, under the project's name for it. A raw
+image (`.img`, `.raw`, `.hdd`) comes out raw; a qcow2 image comes out a
+qcow2. The project's file is never changed.
+
+**How.** The machine never writes the image: every sector it writes stays in
+memory, in `chimera-disk` (above, issue 761). That layer sits between the
+image's format driver (raw or qcow2) and the file, so what it holds are the
+FILE's bytes. The export reads the file and lays every sector the overlay
+holds over it (`chimera_disk_export_read` in `waterbox/chimera-disk.c`): a
+sector written is copied, a sector of zeros is zeros, a sector copied from
+another image is read from that image. For a qcow2 this gives a qcow2 with
+QEMU's own tables, grown where QEMU grew it, so no conversion is needed and
+no "raw instead" fallback was needed either. The tables are complete at
+every frame's end, because every frame ends with `vm_stop`, which flushes
+every disk (`bdrv_flush_all`, `system/cpus.c`). The export uses only the
+system's `open` and `pread` on the files, and never QEMU's block layer, so
+exporting between two frames changes nothing in the machine.
+
+The core gives Chimera one file, the hard disk, through the save data
+exports (`GetSaveDataFileCount`, `...Name`, `...Size`). A disk of gigabytes
+is not in memory as one block, so `GetSaveDataFileBuffer` answers null and
+Chimera reads it 1 MiB at a time with `ReadSaveDataFile` into a 4 MiB buffer
+the core keeps for it (`GetSaveDataScratch`). The menu item is miniBox's
+ready-made Export Save Data window, as in the other cores. A machine with no
+hard disk exports nothing. Floppies are not exported.
+
+**Giving it back (chosen by the contributor, 2026-12-10).** No new slot. The
+exported image goes back in the Hard disk slot of a project, as any image
+does, after it is taken out of the zip the window writes. A save data slot
+would not work here: Chimera opens a zip given to a save slot into memory
+and refuses one over 256 MB (Chimera's docs/save-data.md), and a hard disk
+with a system on it is gigabytes.
+
+**Over 2 GiB.** The window writes a zip, and miniBox's zip has no zip64, so
+it refuses a file over 2 GiB (`waterbox_windows.h`). zip64 is to be added
+to miniBox's window (user-decided, 2026-12-10), in miniBox's own change;
+until this core is built with it, a larger disk is exported with
+`chimera-run --export-savedata`, which writes the files as they are.
+
+**Tests.** The disk test program (`tests/boot/disktest.asm`) writes a
+pattern made from each sector's number, every eighth sector zeros, from
+sector 2048 on; `-DCHECKONLY` builds it to only read the pattern back.
+`waterbox/tests/check-export.py` checks an exported raw image sector by
+sector: the pattern where the program wrote, the original's bytes
+everywhere else.
+
+- `savedata:raw` (test script): 8 MiB written to a blank 64 MiB raw disk in
+  120 frames, then exported. The export is the disk with the writes and
+  nothing else changed, the native reference exports the same bytes, and the
+  project's file has the same sha1 as before. The export, given as the hard
+  disk of another project with the reading program on a floppy, reads back
+  all 16384 sectors.
+- `savedata:qcow2` (test script): the same disk converted to qcow2 by
+  qemu-img (393216 bytes). The export is a qcow2 of 8781824 bytes that
+  `qemu-img check` finds no error in; converted back to raw it holds the
+  writes over the original. Native and sandbox exports are the same bytes.
+  It says SKIP without qemu-img (the qemu-utils package).
+- `engine:savedata` (frontend test): the 64 MiB disk as a project, played
+  120 frames by `chimera-run --export-savedata`: the export holds the
+  writes, and the project's file is unchanged.
+
+Broken on purpose, each failed: the disk given back being the original
+instead of the export (`savedata:raw`: the reader says 'F', not 'P'), and the
+check pointed at the original instead of the export (`savedata:qcow2`,
+`engine:savedata`: "sector 2048 differs from what was written").
+
+Measured on jaffanator01 (chimera-dev, a loaded machine), a blank 4 GiB raw
+disk with 160 MiB written in 600 frames:
+
+| | run-wbx | chimera-run |
+|---|---|---|
+| the export (4 GiB written out) | 1.80 s | about 3.7 s (27.17 s with it, 23.46 s without) |
+| peak memory, without and with the export | 363 MB, 367 MB | 383 MB, 384 MB |
+
+Both exports are the same bytes; the 160 MiB written are there, the rest
+of the 4 GiB is the original's (zeros), and the original's sha1 did not
+change. The memory the export adds is its 4 MiB buffer: the disk is never
+held whole. Through miniBox's window (the engine's request, as Chimera's
+window makes it), the 64 MiB disk came out as a zip holding `disk8.img`
+stored as it is, 1.51 s, and right by check-export.py; the 4 GiB disk was
+refused ("the save data could not be written"), as above.
+
+Not proved: a real system's disk (Windows or Linux installed on it), a
+qcow2 grown by a real system, Windows and macOS builds.

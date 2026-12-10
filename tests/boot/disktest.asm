@@ -12,6 +12,10 @@
 ; The result is at 0000:0500 in the machine's RAM: 'P' when all four matched,
 ; 'F' when one did not, 'E' when the disk said error; and the sectors written,
 ; as a dword, at 0000:0504. The same letter is shown at the top left.
+;
+; Assembled with -DCHECKONLY it writes nothing and only reads the four sectors
+; back: booted from a floppy beside a hard disk that Export Save Data wrote
+; (issue 788), it says whether that disk holds what the writing run wrote.
 
 BITS 16
 ORG 0x7C00
@@ -48,6 +52,10 @@ start:
 	mov al, 0xC6
 	out dx, al
 	call ready
+%ifdef CHECKONLY
+	mov dword [0x504], COUNT
+	jmp readback
+%endif
 	mov ebp, FIRST
 .command:
 	mov al, 0               ; 256 sectors
@@ -78,6 +86,7 @@ start:
 	sub dword [0x504], FIRST
 	cmp ebp, FIRST + COUNT
 	jb .command
+readback:
 	; read back four sectors
 	mov eax, FIRST
 	call check

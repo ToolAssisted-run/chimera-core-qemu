@@ -22,6 +22,10 @@
 #                   MiB of System RAM is run-wbx's with no input
 #   keybinds        Chimera's window adopts the package's default bindings
 #                   (check-keybinds.py, from the DOSBox-X core)
+#   engine:savedata a project of a 64 MiB disk the disk test program writes
+#                   8 MiB to, played by chimera-run with --export-savedata:
+#                   Chimera's engine reads the hard disk out a window at a
+#                   time, and it is the disk with the writes (issue 788)
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 wb="$(cd "$here/.." && pwd)"
@@ -146,6 +150,32 @@ else
 		report engine:cdswap FAIL "the program read the discs '$seen', not ABA"
 	else
 		report engine:cdswap PASS "$frames frames of a movie pressing CD Swap twice: System RAM is run-wbx's, and the program read disc A, then B, then A"
+	fi
+fi
+
+# ---- engine:savedata (issue 788) ----------------------------------------------
+mkdir -p "$work/sd/out"
+nasm -f bin -DMIB=8 -o "$work/sd/disktest.bin" "$root/tests/boot/disktest.asm" || exit 2
+python3 -c "import sys; f=open(sys.argv[2],'wb'); f.write(open(sys.argv[1],'rb').read()); f.truncate(64 << 20)" \
+	"$work/sd/disktest.bin" "$work/sd/disk8.img"
+# a movie of 120 frames with nothing held: the program writes on its own
+python3 -c "
+import json, sys
+inp = json.load(open(sys.argv[1]))['input']
+open(sys.argv[2], 'w').write(('|' + '%5d,' % 0 * len(inp['axes']) + '.' * len(inp['buttons']) + '|\\n') * 120)" \
+	"$wb/waterbox.config" "$work/sd/movie.txt"
+before="$(sha1sum < "$work/sd/disk8.img")"
+if ! "$crun" --new-project "$work/sd/sd.chimeraProject" "$package" --file hdd="$work/sd/disk8.img" \
+	--movie "$work/sd/movie.txt" --settings '{"ramMiB": "16", "portAccessNs": 0}' > "$work/sd.new-project.log" 2>&1; then
+	report engine:savedata FAIL "no project made ($work/sd.new-project.log)"
+else
+	timeout 900 "$crun" --project "$work/sd/sd.chimeraProject" "$package" --frames 120 \
+		--export-savedata "$work/sd/out" > "$work/sd.engine.log" 2>&1
+	checked="$(python3 "$here/check-export.py" "$work/sd/disk8.img" "$work/sd/out/disk8.img" 8 2>&1)"
+	if [ "${checked%%:*}" = "ok" ] && [ "$(sha1sum < "$work/sd/disk8.img")" = "$before" ]; then
+		report engine:savedata PASS "chimera-run --export-savedata wrote the hard disk, and the project's file is unchanged: $checked"
+	else
+		report engine:savedata FAIL "$checked; the project's file $([ "$(sha1sum < "$work/sd/disk8.img")" = "$before" ] && echo unchanged || echo CHANGED) ($work/sd.engine.log)"
 	fi
 fi
 

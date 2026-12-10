@@ -521,6 +521,160 @@ chimera_disk_co_flush(BlockDriverState *bs)
     return ret;
 }
 
+/* ---- Export Save Data (Chimera issue 788, user-decided 2026-12-10) -------
+ *
+ * The image as the machine has it now: the file the project gave, with every
+ * sector the overlay holds laid over it. The overlay sits under the image's
+ * format driver (raw or qcow2: the drive is format -> chimera-disk -> file),
+ * so these bytes are the image FILE's, in its own format: a qcow2 comes out a
+ * qcow2, its own tables included, grown where QEMU's qcow2 driver grew it. At
+ * a frame boundary the qcow2 driver holds no table it has not written into
+ * the overlay: every frame ends with vm_stop(), which flushes every disk
+ * (bdrv_flush_all in system/cpus.c).
+ *
+ * Read with the system's own calls, never through the block layer, and only
+ * read: no request is made, no coroutine runs, and no read is remembered for
+ * the copy matching above (remember_read), so an export between two frames
+ * changes nothing of the machine. The project's file is only opened to read:
+ * it stays as it was. */
+
+int64_t chimera_disk_export_size(BlockDriverState *bs);
+int64_t chimera_disk_export_read(BlockDriverState *bs, int64_t offset,
+                                 uint8_t *buf, int64_t len);
+
+/* the file under a chimera-disk node, opened to read */
+static int export_open(BlockDriverState *filter)
+{
+    if (filter == NULL || filter->file == NULL || filter->file->bs == NULL) {
+        return -1;
+    }
+    return open(filter->file->bs->filename, O_RDONLY);
+}
+
+static int64_t export_base_length(BlockDriverState *bs)
+{
+    int fd = export_open(bs);
+    if (fd < 0) {
+        return -1;
+    }
+    off_t end = lseek(fd, 0, SEEK_END);
+    close(fd);
+    return end;
+}
+
+/* the image's length: the file's, or past it where the guest's writes (a
+ * qcow2's new clusters) went further */
+int64_t chimera_disk_export_size(BlockDriverState *bs)
+{
+    ChimeraDiskState *st = bs->opaque;
+    int64_t end = export_base_length(bs);
+    if (end < 0) {
+        return -1;
+    }
+    if (st->cow && st->overlay) {
+        GHashTableIter it;
+        gpointer key, value;
+        g_hash_table_iter_init(&it, st->overlay);
+        while (g_hash_table_iter_next(&it, &key, &value)) {
+            const CowChunk *c = value;
+            for (int s = COW_SECTORS - 1; s >= 0; s--) {
+                if (c->sector[s] != SRC_BASE) {
+                    end = MAX(end, *(int64_t *)key * COW_CHUNK + (int64_t)(s + 1) * COW_SECTOR);
+                    break;
+                }
+            }
+        }
+    }
+    return end;
+}
+
+static int64_t export_pread(int fd, uint8_t *buf, int64_t len, int64_t at)
+{
+    int64_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, (size_t)(len - done), (off_t)(at + done));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        done += n;
+    }
+    return done;
+}
+
+/* [offset, offset + len) of the image into buf; the bytes given, or -1 */
+int64_t chimera_disk_export_read(BlockDriverState *bs, int64_t offset,
+                                 uint8_t *buf, int64_t len)
+{
+    ChimeraDiskState *st = bs->opaque;
+    const int64_t size = chimera_disk_export_size(bs);
+    if (size < 0 || offset < 0 || len < 0) {
+        return -1;
+    }
+    if (offset >= size || len == 0) {
+        return 0;
+    }
+    len = MIN(len, size - offset);
+
+    /* the file's bytes, zeros past its end */
+    int fd = export_open(bs);
+    if (fd < 0) {
+        return -1;
+    }
+    int64_t got = export_pread(fd, buf, len, offset);
+    close(fd);
+    memset(buf + got, 0, (size_t)(len - got));
+    if (!st->cow || st->overlay == NULL) {
+        return len;
+    }
+
+    /* then every sector the overlay holds in the range, over them */
+    BlockDriverState *src_bs = NULL;   /* the image the last mirror came from */
+    int src_fd = -1;
+    int64_t ret = len;
+    for (int64_t ci = offset / COW_CHUNK; ci * COW_CHUNK < offset + len && ret >= 0; ci++) {
+        const CowChunk *c = g_hash_table_lookup(st->overlay, &ci);
+        if (c == NULL) {
+            continue;
+        }
+        const int64_t cs = ci * COW_CHUNK;
+        for (int s = 0; s < COW_SECTORS; s++) {
+            const int64_t sec = cs + (int64_t)s * COW_SECTOR;
+            const int64_t from = MAX(offset, sec);
+            const int64_t to = MIN(offset + len, sec + COW_SECTOR);
+            if (from >= to || c->sector[s] == SRC_BASE) {
+                continue;
+            }
+            uint8_t *dst = buf + (from - offset);
+            const int64_t n = to - from;
+            if (c->sector[s] == SRC_DATA) {
+                memcpy(dst, c->data + s * COW_SECTOR + (from - sec), (size_t)n);
+            } else if (c->sector[s] == SRC_ZERO) {
+                memset(dst, 0, (size_t)n);
+            } else {
+                /* a mirror: the same bytes at an offset of another image */
+                if (c->src != src_bs) {
+                    if (src_fd >= 0) {
+                        close(src_fd);
+                    }
+                    src_bs = c->src;
+                    src_fd = export_open(src_bs);
+                }
+                if (src_fd < 0 || export_pread(src_fd, dst, n, c->sector[s] + (from - sec)) != n) {
+                    ret = -1;
+                    break;
+                }
+            }
+        }
+    }
+    if (src_fd >= 0) {
+        close(src_fd);
+    }
+    return ret;
+}
+
 static BlockDriver bdrv_chimera_disk = {
     .format_name            = "chimera-disk",
     .instance_size          = sizeof(ChimeraDiskState),

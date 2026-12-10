@@ -20,6 +20,9 @@
  *              loaded (for finding what a load changes)
  * --flush-every-frame  tells the core a state was loaded before every frame,
  *              with no load
+ * --savedata-out DIR  after the last frame, writes what Export Save Data
+ *              exports (the hard disk) into DIR under its name, read a window
+ *              at a time as Chimera's engine reads it (issue 788)
  *
  * Based on the xemu core's run-wbx.c.
  */
@@ -106,6 +109,7 @@ int main(int argc, char **argv)
 {
     const char *wbx = 0, *inputPath = 0, *logPath = 0, *ramOut = 0, *videoOut = 0;
     const char *stateOut = 0, *stateFile = 0, *loadPath = 0, *audioOut = 0, *layoutArg = 0;
+    const char *savedataOut = 0;
     const char *mounts[64];
     int nmounts = 0;
     long frames = 60, ramEvery = 0, saveAt = -1;
@@ -129,6 +133,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-state-loaded")) noStateLoaded = 1;
         else if (!strcmp(argv[i], "--flush-every-frame")) flushEveryFrame = 1;
         else if (!strcmp(argv[i], "--audio-out") && i + 1 < argc) audioOut = argv[++i];
+        else if (!strcmp(argv[i], "--savedata-out") && i + 1 < argc) savedataOut = argv[++i];
         else if (!strcmp(argv[i], "--timing") && i + 1 < argc) timingEvery = strtol(argv[++i], 0, 0);
         else if (!wbx) wbx = argv[i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
@@ -333,6 +338,38 @@ int main(int argc, char **argv)
         if (!f) { fprintf(stderr, "cannot write %s\n", stateOut); return 1; }
         fwrite(GetStateData(), 1, (size_t)size, f);
         fclose(f);
+    }
+    if (savedataOut) {
+        typedef int32_t (*countfn)(void);
+        typedef const char *(*namefn)(int32_t);
+        typedef int64_t (*sizefn)(int32_t);
+        typedef int64_t (*readfn)(int32_t, int64_t, int64_t);
+        typedef const uint8_t *(*scratchfn)(void);
+        countfn count = (countfn)proc("GetSaveDataFileCount");
+        namefn name = (namefn)proc("GetSaveDataFileName");
+        sizefn size = (sizefn)proc("GetSaveDataFileSize");
+        readfn read = (readfn)proc("ReadSaveDataFile");
+        scratchfn scratch = (scratchfn)proc("GetSaveDataScratch");
+        struct timespec e0, e1;
+        clock_gettime(CLOCK_MONOTONIC, &e0);
+        for (int32_t i = 0, n = count(); i < n; i++) {
+            char path[4096];
+            snprintf(path, sizeof path, "%s/%s", savedataOut, name(i));
+            FILE *f = fopen(path, "wb");
+            if (!f) { fprintf(stderr, "cannot write %s\n", path); return 1; }
+            const int64_t total = size(i);
+            int64_t at = 0;
+            while (at < total) {
+                int64_t got = read(i, at, total - at);
+                if (got <= 0 || got > total - at) break;
+                fwrite(scratch(), 1, (size_t)got, f);
+                at += got;
+            }
+            fclose(f);
+            clock_gettime(CLOCK_MONOTONIC, &e1);
+            fprintf(stderr, "savedata %s %" PRId64 "%s in %.2f s\n", name(i), at, at == total ? "" : " (short)",
+                    (double)(e1.tv_sec - e0.tv_sec) + (double)(e1.tv_nsec - e0.tv_nsec) / 1e9);
+        }
     }
     wbx_deactivate_host(g_h, &r);
     return 0;

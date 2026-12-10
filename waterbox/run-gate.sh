@@ -321,10 +321,10 @@ fi
 # 0000:0500 with the count of sectors written at 0000:0504.
 # result <ram file>: "<letter> <sectors written>"
 result() { python3 -c "import sys,struct; b=open(sys.argv[1],'rb').read(); print(chr(b[0x500]), struct.unpack_from('<I', b, 0x504)[0])" "$1" 2>/dev/null; }
-# a sparse disk of 1 GiB starting with the program, assembled for <MiB>
-disktest() { # disktest <MiB> <image>
+# a sparse disk (of 1 GiB, or <MiB of disk>) starting with the program, assembled for <MiB>
+disktest() { # disktest <MiB> <image> [<MiB of disk>]
 	nasm -f bin -DMIB="$1" -o "$2.bin" "$root/tests/boot/disktest.asm" || return 1
-	python3 -c "import sys; f=open(sys.argv[2],'wb'); f.write(open(sys.argv[1],'rb').read()); f.truncate(1 << 30)" "$2.bin" "$2"
+	python3 -c "import sys; f=open(sys.argv[2],'wb'); f.write(open(sys.argv[1],'rb').read()); f.truncate(int(sys.argv[3]) << 20)" "$2.bin" "$2" "${3:-1024}"
 }
 dsettings='{"ramMiB": "16", "portAccessNs": 0}'
 dframes=600
@@ -363,6 +363,67 @@ if disktest 600 "$gate/shared/disk600.img"; then
 	fi
 else
 	FAIL "disk:full - nasm could not assemble tests/boot/disktest.asm"
+fi
+
+# ---- Export Save Data: the hard disk (issue 788) ----------------------------
+# (These two tests keep their folder in sv, because sandbox_run changes d.)
+# 8. 8 MiB written to a 64 MiB raw disk, then exported: the export is the disk
+# with those writes and nothing else changed, native == sandbox, and the
+# project's file is as it was. Given back as the hard disk of another project,
+# with a program on a floppy that only reads (disktest.asm -DCHECKONLY), the
+# machine reads the writes back from it.
+sv="$gate/savedata"; rm -rf "$sv"; mkdir -p "$sv"
+if disktest 8 "$gate/shared/disk8.img" 64 && nasm -f bin -DMIB=8 -DCHECKONLY -o "$gate/shared/check8.bin" "$root/tests/boot/disktest.asm"; then
+	before="$(sha1sum < "$gate/shared/disk8.img")"
+	prepare "$sv/run" hdd "$gate/shared/disk8.img" "$dsettings"
+	mkdir -p "$sv/native" "$sv/sandbox"
+	( cd "$sv/run" && env CHIMERA_FRAMES=120 CHIMERA_RAM_OUT=a.ram CHIMERA_SAVEDATA_OUT="$sv/native" "$native" > a.out 2>&1 )
+	sandbox_run "$sv/run" 120 w "" --ram-out "$sv/run/w.ram" --savedata-out "$sv/sandbox"
+	wa="$(result "$sv/run/w.ram")"
+	checked="$(python3 "$here/tests/check-export.py" "$gate/shared/disk8.img" "$sv/sandbox/disk8.img" 8 2>&1)"
+	# given back: the exported disk in the Hard disk slot, the reader on a floppy
+	mkdir -p "$sv/back"
+	for f in $firmware; do cp "$root/extern/qemu/pc-bios/$f" "$sv/back/$f"; done
+	cp "$sv/sandbox/disk8.img" "$sv/back/disk8.img"
+	python3 -c "import sys; b=open(sys.argv[1],'rb').read(); open(sys.argv[2],'wb').write(b+bytes(1474560-len(b)))" "$gate/shared/check8.bin" "$sv/back/check8.img"
+	printf '{"hdd": ["disk8.img"], "floppy": ["check8.img"]}\n' > "$sv/back/slots"
+	printf '%s\n' "$dsettings" > "$sv/back/settings"
+	sandbox_run "$sv/back" 60 w "" --ram-out "$sv/back/w.ram"
+	ba="$(result "$sv/back/w.ram")"
+	if [ "$wa" = "P 16384" ] && [ "${checked%%:*}" = "ok" ] && cmp -s "$sv/native/disk8.img" "$sv/sandbox/disk8.img" \
+		&& [ "$(sha1sum < "$gate/shared/disk8.img")" = "$before" ] && [ "$ba" = "P 16384" ]; then
+		PASS "savedata:raw - the exported hard disk is the 64 MiB image with the 8 MiB the machine wrote ($checked), native == sandbox, the project's file unchanged; given back as the hard disk of another project, a reader on a floppy finds the writes"
+	else
+		FAIL "savedata:raw - writer '$wa', export: $checked, native $(cmp -s "$sv/native/disk8.img" "$sv/sandbox/disk8.img" && echo "==" || echo "!=") sandbox, file $([ "$(sha1sum < "$gate/shared/disk8.img")" = "$before" ] && echo unchanged || echo CHANGED), given back '$ba' (want P 16384) ($sv)"
+	fi
+else
+	FAIL "savedata:raw - nasm could not assemble tests/boot/disktest.asm"
+fi
+
+# 9. The same on a qcow2 disk: the export is a qcow2 that qemu-img finds
+# without errors and whose disk is the writes over the original. Needs
+# qemu-img (the qemu-utils package), and says SKIP without it.
+sv="$gate/savedata-qcow2"; rm -rf "$sv"; mkdir -p "$sv"
+if ! command -v qemu-img > /dev/null 2>&1; then
+	SKIP "savedata:qcow2 - no qemu-img"
+elif qemu-img convert -f raw -O qcow2 "$gate/shared/disk8.img" "$gate/shared/disk8.qcow2" 2> "$sv/convert.err"; then
+	before="$(sha1sum < "$gate/shared/disk8.qcow2")"
+	prepare "$sv/run" hdd "$gate/shared/disk8.qcow2" "$dsettings"
+	mkdir -p "$sv/native" "$sv/sandbox"
+	( cd "$sv/run" && env CHIMERA_FRAMES=120 CHIMERA_RAM_OUT=a.ram CHIMERA_SAVEDATA_OUT="$sv/native" "$native" > a.out 2>&1 )
+	sandbox_run "$sv/run" 120 w "" --ram-out "$sv/run/w.ram" --savedata-out "$sv/sandbox"
+	wa="$(result "$sv/run/w.ram")"
+	qemu-img check -f qcow2 "$sv/sandbox/disk8.qcow2" > "$sv/check.txt" 2>&1; qc=$?
+	qemu-img convert -f qcow2 -O raw "$sv/sandbox/disk8.qcow2" "$sv/disk8.raw" 2>> "$sv/check.txt"
+	checked="$(python3 "$here/tests/check-export.py" "$gate/shared/disk8.img" "$sv/disk8.raw" 8 2>&1)"
+	if [ "$wa" = "P 16384" ] && [ "$qc" -eq 0 ] && [ "${checked%%:*}" = "ok" ] && cmp -s "$sv/native/disk8.qcow2" "$sv/sandbox/disk8.qcow2" \
+		&& [ "$(sha1sum < "$gate/shared/disk8.qcow2")" = "$before" ]; then
+		PASS "savedata:qcow2 - the exported qcow2 ($(wc -c < "$sv/sandbox/disk8.qcow2") bytes, the original $(wc -c < "$gate/shared/disk8.qcow2")) passes qemu-img check and holds the 8 MiB written over the original ($checked), native == sandbox, the project's file unchanged"
+	else
+		FAIL "savedata:qcow2 - writer '$wa', qemu-img check $qc ($(tail -1 "$sv/check.txt")), $checked, native $(cmp -s "$sv/native/disk8.qcow2" "$sv/sandbox/disk8.qcow2" && echo "==" || echo "!=") sandbox ($sv)"
+	fi
+else
+	FAIL "savedata:qcow2 - qemu-img could not make the image ($(cat "$sv/convert.err"))"
 fi
 
 # ---- free systems, outside the repository -----------------------------------

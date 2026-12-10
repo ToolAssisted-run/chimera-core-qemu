@@ -42,6 +42,7 @@
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "block/block-global-state.h"
+#include "block/block_int.h"
 #include "system/block-backend.h"
 #include "qemu-main.h"
 #include "standard-headers/linux/input-event-codes.h"
@@ -117,6 +118,8 @@ __asm__(".globl sigsetjmp\n"
 #define TEXT_ARG "\x1f"
 
 static char g_loadError[512];
+/* the hard disk's name in the project, set at power-on ("" for none) */
+static char g_hddName[256];
 
 /* ---- the controls ----------------------------------------------------------
  *
@@ -972,6 +975,8 @@ static int chimera_init(void)
     if (hdd[0]) {
         add_disk("hd0", hdd, false, "ide.0", 0);
     }
+    /* the name Export Save Data writes the hard disk under: the project's */
+    snprintf(g_hddName, sizeof g_hddName, "%s", hdd);
     /* the first CD drive is the secondary IDE channel's master (the Q35's
      * second SATA port); a project with a disc for the second drive has it
      * too, empty if the project has no other CD */
@@ -1083,6 +1088,58 @@ static int64_t write_state_stream(void)
     return g_stateSize;
 }
 
+/* ---- Export Save Data: the hard disk (Chimera issue 788) ------------------
+ * The owner decided (2026-12-10): Export Save Data writes the hard disk the
+ * project attached, with everything the machine wrote to it, in the image's
+ * own format, under the project's name for it; the project's file is never
+ * changed. One file, the hard disk: chimera-disk.c reads it out, the overlay
+ * laid over the file. It is given back as a hard disk, in the Hard disk slot
+ * (docs/PLAN.md, "Export Save Data"). Read a window at a time
+ * (ReadSaveDataFile into the scratch below), as no address holds a disk of
+ * gigabytes whole; GetSaveDataFileBuffer answers null, which says so. */
+int64_t chimera_disk_export_size(BlockDriverState *bs);
+int64_t chimera_disk_export_read(BlockDriverState *bs, int64_t offset,
+                                 uint8_t *buf, int64_t len);
+
+/* the hard disk's chimera-disk node: under the drive's format node (raw or
+ * qcow2), or null for a machine with no hard disk */
+static BlockDriverState *hdd_overlay(void)
+{
+    if (g_hddName[0] == '\0') {
+        return NULL;
+    }
+    BlockBackend *blk = blk_by_name("hd0");
+    BlockDriverState *format = blk ? blk_bs(blk) : NULL;
+    BlockDriverState *f = format && format->file ? format->file->bs : NULL;
+    if (f == NULL || f->drv == NULL || strcmp(f->drv->format_name, "chimera-disk") != 0) {
+        return NULL;
+    }
+    return f;
+}
+
+static int32_t savedata_count(void)
+{
+    return hdd_overlay() ? 1 : 0;
+}
+
+static const char *savedata_name(int32_t index)
+{
+    return index == 0 && hdd_overlay() ? g_hddName : NULL;
+}
+
+static int64_t savedata_size(int32_t index)
+{
+    BlockDriverState *f = index == 0 ? hdd_overlay() : NULL;
+    int64_t n = f ? chimera_disk_export_size(f) : 0;
+    return n < 0 ? 0 : n;
+}
+
+static int64_t savedata_read(int32_t index, int64_t offset, uint8_t *buf, int64_t len)
+{
+    BlockDriverState *f = index == 0 ? hdd_overlay() : NULL;
+    return f ? chimera_disk_export_read(f, offset, buf, len) : -1;
+}
+
 /* ---- FNV-1a, for the frame log both builds write -------------------------- */
 static uint64_t fnv1a(const void *p, size_t n)
 {
@@ -1097,6 +1154,12 @@ static uint64_t fnv1a(const void *p, size_t n)
 
 #ifdef CHIMERA_GUEST
 /* ==== the exports Chimera calls ============================================ */
+
+/* this core's windows in Chimera's Emulator menu: miniBox's ready-made Export
+ * Save Data, built on the save data exports below (Chimera has no tool of its
+ * own for a core, Chimera issue 610) */
+#define WBX_WINDOWS_IMPLEMENTATION
+#include "waterbox_windows.h"
 
 int main(void)
 {
@@ -1181,6 +1244,46 @@ CHIMERA_EXPORT void StateLoaded(void)
         vm_stop(RUN_STATE_PAUSED);
     }
     tb_flush__exclusive_or_serial();
+}
+
+/* Export Save Data (Chimera issue 788): the hard disk, a window at a time */
+#define SAVEDATA_WINDOW (4 << 20)
+static CHIMERA_INVISIBLE uint8_t g_saveWindow[SAVEDATA_WINDOW];
+
+CHIMERA_EXPORT int32_t GetSaveDataFileCount(void)
+{
+    return savedata_count();
+}
+
+CHIMERA_EXPORT const char *GetSaveDataFileName(int32_t index)
+{
+    return savedata_name(index);
+}
+
+CHIMERA_EXPORT int64_t GetSaveDataFileSize(int32_t index)
+{
+    return savedata_size(index);
+}
+
+/* null: no address holds the disk whole, so it is read a window at a time */
+CHIMERA_EXPORT const uint8_t *GetSaveDataFileBuffer(int32_t index)
+{
+    (void)index;
+    return NULL;
+}
+
+CHIMERA_EXPORT uintptr_t GetSaveDataScratch(void)
+{
+    return (uintptr_t)g_saveWindow;
+}
+
+CHIMERA_EXPORT int64_t ReadSaveDataFile(int32_t index, int64_t offset, int64_t len)
+{
+    if (len > SAVEDATA_WINDOW) {
+        len = SAVEDATA_WINDOW;
+    }
+    int64_t n = savedata_read(index, offset, g_saveWindow, len);
+    return n < 0 ? 0 : n;
 }
 
 CHIMERA_EXPORT int GetMemoryDomainCount(void)
@@ -1371,6 +1474,31 @@ int main(int argc, char **argv)
             fwrite(hdr, 4, 3, f);
             fwrite(pix, 4, (size_t)g_videoWidth * g_videoHeight, f);
             fclose(f);
+        }
+    }
+    /* CHIMERA_SAVEDATA_OUT=dir: what Export Save Data writes, the hard disk
+     * under its name, as the sandbox's exports read it */
+    const char *savedata_out = getenv("CHIMERA_SAVEDATA_OUT");
+    if (savedata_out) {
+        for (int32_t i = 0; i < savedata_count(); i++) {
+            char path[4096];
+            snprintf(path, sizeof path, "%s/%s", savedata_out, savedata_name(i));
+            FILE *f = fopen(path, "wb");
+            const int64_t size = savedata_size(i);
+            static uint8_t window[4 << 20];
+            int64_t at = 0;
+            while (f && at < size) {
+                int64_t n = savedata_read(i, at, window, MIN((int64_t)sizeof window, size - at));
+                if (n <= 0) {
+                    break;
+                }
+                fwrite(window, 1, (size_t)n, f);
+                at += n;
+            }
+            if (f) {
+                fclose(f);
+            }
+            fprintf(stderr, "savedata %s %" PRId64 "%s\n", savedata_name(i), at, at == size ? "" : " (short)");
         }
     }
     const char *state_out = getenv("CHIMERA_STATE_OUT");
