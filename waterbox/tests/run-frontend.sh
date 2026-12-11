@@ -13,6 +13,10 @@
 #                   disk and a movie typing two keys and moving the mouse,
 #                   played by chimera-run: System RAM at the end is run-wbx's
 #                   with the same input
+#   engine:turbo    the same project, played to frame 240 drawing every frame
+#                   and drawing none (as a Turbo seek runs it): the states
+#                   stored at frames 80, 160 and 240 are the same bytes
+#                   (chimera-run --check-turbo-states)
 #   engine:cdswap   a project of the CD test program's disk and two CDs made
 #                   here, and a movie pressing CD Swap twice, played by
 #                   chimera-run: System RAM at the end is run-wbx's, and the
@@ -106,6 +110,22 @@ else
 	else
 		report engine:movie FAIL "System RAM differs from run-wbx's ($work/movie.engine.ram)"
 	fi
+fi
+
+# ---- engine:turbo ------------------------------------------------------------
+# A Turbo seek runs frames without drawing them and stores states on the way:
+# each must be the same bytes as a state stored after the same frames drawn.
+# The movie's project, whose screen changes as the machine boots and types.
+if [ -f "$work/project/movie.chimeraProject" ]; then
+	timeout 900 "$crun" --project "$work/project/movie.chimeraProject" "$package" \
+		--check-turbo-states 80,160,240 > "$work/turbo.log" 2>&1
+	if [ $? -eq 0 ] && [ "$(grep -c ': the same' "$work/turbo.log")" = 3 ]; then
+		report engine:turbo PASS "states stored at frames 80, 160 and 240 of the movie, drawn and not drawn, are the same bytes"
+	else
+		report engine:turbo FAIL "$(grep -m1 ': differs' "$work/turbo.log" | cut -c14-) $(grep -m1 '^turbo-states   ' "$work/turbo.log" | cut -c16-) ($work/turbo.log)"
+	fi
+else
+	report engine:turbo FAIL "no project made ($work/new-project.log)"
 fi
 
 # ---- engine:cdswap --------------------------------------------------------------

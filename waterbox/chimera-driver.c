@@ -30,6 +30,8 @@
 #include "system/runstate.h"
 #include "system/replay.h"
 #include "system/cpus.h"
+#include "qemu/seqlock.h"
+#include "system/cpu-timers-internal.h"
 #include "system/ram_addr.h"
 #include "hw/core/cpu.h"
 #include "ui/console.h"
@@ -455,6 +457,8 @@ static bool machine_off(void)
     return runstate_check(RUN_STATE_SHUTDOWN);
 }
 
+static uint32_t *read_picture(void); /* the picture, below */
+
 static void run_one_frame(void)
 {
     int status = 0;
@@ -482,9 +486,24 @@ static void run_one_frame(void)
         if (runstate_is_running()) {
             vm_stop(RUN_STATE_PAUSED);
         }
+        /* Stopping adds the time the host's processor counter moved while
+         * the machine ran to cpu_ticks_offset, a number no two runs share.
+         * Under icount nothing reads it (the TSC and the clocks come from the
+         * instruction count; patch 0002 writes it as zero in the state
+         * stream too), but it is in every savestate, so a state stored while
+         * playing and one stored at the same frame in a Turbo seek, which
+         * runs faster, were not the same bytes. It is zero at every frame's
+         * end instead. */
+        timers_state.cpu_ticks_offset = 0;
     }
-    /* the picture: the VGA card draws its memory into the console's surface */
+    /* the picture: the VGA card draws its memory into the console's surface,
+     * and it is converted to the BGRA handed out on every frame, drawn or
+     * not. The conversion takes memory from the heap and fills pixman's
+     * cache of drawing routines, both in the savestate, so done only when the
+     * frontend asks for the picture, it made a state stored in a Turbo seek
+     * (which asks for none) other bytes than one stored while playing. */
     qemu_console_hw_update(qemu_console_lookup_by_index(0));
+    read_picture();
     /* the sound: everything up to this instant is mixed, and the frame takes
      * its 735 frames of it (44100 / 60). Every frame, whether anybody listens
      * or not: taking it runs the sound cards. */
@@ -1198,7 +1217,7 @@ CHIMERA_EXPORT void FrameAdvance(uint64_t packed)
 
 CHIMERA_EXPORT uint32_t *GetVideoBgra(void)
 {
-    return read_picture();
+    return g_video; /* converted at the end of the frame (run_one_frame) */
 }
 
 CHIMERA_EXPORT int GetVideoWidth(void)

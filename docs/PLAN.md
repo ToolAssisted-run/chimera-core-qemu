@@ -710,3 +710,38 @@ refused ("the save data could not be written"), as above.
 
 Not proved: a real system's disk (Windows or Linux installed on it), a
 qcow2 grown by a real system, Windows and macOS builds.
+
+## A Turbo seek's states are the ones playing stores (2026-12-11)
+
+Chimera's Turbo seek runs frames without drawing them and stores states on
+the way: it does not ask for the picture (`GetVideoBgra`). This core has no
+drawing switch and draws every frame, but its states still came out
+different from states stored on the same frames played normally, and
+TAStudio's state history check reported them as bad. Chimera's check
+(`chimera-run --check-turbo-states`) found two causes:
+
+- **The picture was converted only when asked for.** `GetVideoBgra`
+  converted the console's surface to BGRA with pixman, and that takes a
+  little memory from the heap and fills pixman's cache of drawing routines
+  (`fast_path_cache`), both in the state. A Turbo seek asks for no picture,
+  so its states held another heap and cache. The conversion now runs at the
+  end of every frame (`run_one_frame`), and `GetVideoBgra` hands out the
+  result. The picture itself was already in no state.
+- **The host's processor counter.** Stopping the machine at a frame's end
+  adds how far the host's processor counter (`rdtsc`) moved while it ran to
+  `timers_state.cpu_ticks_offset`, so the number is different in every run
+  and in a faster one most of all. Under icount nothing reads it: the
+  guest's TSC and clocks come from the instruction count, and patch 0002
+  already writes it as zero in QEMU's state stream. It is now zero at every
+  frame's end, so it is the same in every savestate.
+
+A state is the same size as before (14,567,747 bytes at frame 160 of the
+test disk's movie). The pictures are the same (frames 20, 100 and 230).
+
+The owner decided that every core's test script runs Chimera's check for
+this (user-decided, 2026-12-10): `tests/run-frontend.sh`'s `engine:turbo`
+plays the test disk's movie and compares the states at frames 80, 160 and
+240 stored drawn and not drawn (about 5 seconds for its four runs). Before
+the change it named `timers_state` and `fast_path_cache` (and heap memory
+the symbol table does not name). With each half undone on purpose it failed
+again, naming `fast_path_cache` and `timers_state` in turn.
