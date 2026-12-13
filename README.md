@@ -3,8 +3,8 @@
 An x86 PC for [Chimera](https://github.com/ToolAssisted-run/chimera), built
 from [QEMU](https://www.qemu.org) 11.1.4. One processor emulated in software
 (QEMU's TCG), a VGA card, a PS/2 keyboard and mouse, an IDE hard disk, one or
-two CD drives, a floppy drive, the PC speaker, a Sound Blaster 16 with an OPL3, and
-SeaBIOS. The machine's clock is its instruction count, so the same
+two CD drives, a floppy drive, the PC speaker, a Sound Blaster 16 with an OPL3 (or,
+as a setting, an AC97 or Intel HD Audio), and SeaBIOS. The machine's clock is its instruction count, so the same
 inputs give the same frames, every savestate is the whole machine, and a movie
 plays back the same way on every computer.
 
@@ -30,7 +30,8 @@ firmware (SeaBIOS and the VGA BIOS, both free) is in the package; you bring noth
 
 The settings are the machine: the chipset (440FX or Q35), the processor
 model, its speed (31 to 1000 million instructions a second), the memory, the
-graphics card (standard VGA, Cirrus Logic, Bochs display), the sound cards,
+graphics card (standard VGA, Cirrus Logic, Bochs display), the sound card
+(the Sound Blaster 16 with an OPL3, the OPL3 alone, an AC97 or Intel HD Audio),
 the boot order, the time an I/O port access takes, and the calendar clock at
 power-on.
 
@@ -53,7 +54,8 @@ The test script builds its own test disks from a small program that draws
 what the keyboard and the mouse do and plays the speaker, the OPL3 and the
 Sound Blaster (`tests/boot/inputtest.asm`), so it needs no other content: two
 native runs, native against the sandbox, the input, the sound, a floppy boot
-and swap, CD swaps and a second CD drive (`tests/boot/cdtest.asm`), savestates around every frame and across processes, 160 MiB written to the hard disk and read back, a disk that fills the core's memory, and the hard disk exported, raw and qcow2, and given back (`tests/boot/disktest.asm`), then the
+and swap, CD swaps and a second CD drive (`tests/boot/cdtest.asm`), the AC97 and
+Intel HD Audio playing a tone (`tests/boot/soundtest.asm`), savestates around every frame and across processes, 160 MiB written to the hard disk and read back, a disk that fills the core's memory, and the hard disk exported, raw and qcow2, and given back (`tests/boot/disktest.asm`), then the
 package through `chimera-run` and Chimera's window. With `QEMU_DOS_ISO` (a FreeDOS live CD)
 and `QEMU_LINUX_ISO` (a small Linux CD) it also compares a real system's
 boot. What was measured, and why each choice was made, is in

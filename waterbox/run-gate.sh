@@ -291,6 +291,95 @@ PY2
 	fi
 fi
 
+# 3e. the PCI sound cards (issue 812): the sound setting's "ac97" and "hda".
+# The test program (tests/boot/soundtest.asm, from the hard disk) looks for
+# a sound card on the PCI bus by its class, as a driver does, and plays a
+# 750 Hz square wave through the one it finds by DMA; it keeps at 0x600 what
+# it found and how far it got. Each card on both machines (the 440FX and the
+# Q35): the card is the one the setting names, it plays, the tone is what
+# Chimera gets each frame, native == sandbox; on the 440FX the same through a
+# savestate around every frame and one loaded by another process. Without
+# the setting (the default, the Sound Blaster 16) the program finds no PCI
+# card and nothing is heard. Both devices are in both builds' device lists.
+built=""
+for b in qemu-native qemu-guest; do
+	f="$root/build/$b/x86_64-softmmu-config-devices.mak"
+	if grep -qx 'CONFIG_AC97=y' "$f" 2>/dev/null && grep -qx 'CONFIG_HDA=y' "$f"; then built="$built $b"; fi
+done
+sndtest="$gate/shared/soundtest.img"
+nasm -f bin -o "$gate/shared/soundtest.bin" "$root/tests/boot/soundtest.asm" || { echo "nasm failed" >&2; exit 2; }
+python3 -c "b=open('$gate/shared/soundtest.bin','rb').read(); open('$sndtest','wb').write(b+bytes(1048576-len(b)))"
+d="$gate/pcisound"; prepare "$d" hdd "$sndtest"
+for card in ac97 hda; do
+	for m in pc q35; do
+		printf '{"sound": "%s", "machine": "%s"}\n' "$card" "$m" > "$d/settings"
+		( cd "$d" && env CHIMERA_FRAMES="$frames" CHIMERA_FRAMELOG="n-$card-$m.log" CHIMERA_RAMHASH_EVERY=60 \
+			CHIMERA_AUDIO_OUT="n-$card-$m.snd" CHIMERA_RAM_OUT="n-$card-$m.ram" "$native" > "n-$card-$m.out" 2>&1 )
+		sandbox_run "$d" "$frames" "w-$card-$m" "" --ram-out "$d/w-$card-$m.ram"
+	done
+	printf '{"sound": "%s"}\n' "$card" > "$d/settings"
+	sandbox_run "$d" "$frames" "rr-$card" "" --rerecord --ram-out "$d/rr-$card.ram"
+	sandbox_run "$d" 150 "first-$card" "" --save-at 150 --state-file "$d/$card.st"
+	sandbox_run "$d" "$((frames - 150))" "second-$card" "" --load "$d/$card.st" --ram-out "$d/second-$card.ram"
+done
+rm -f "$d/settings"
+sandbox_run "$d" "$frames" w-default "" --ram-out "$d/w-default.ram"
+python3 - "$d" "$frames" "$built" <<'PY3'
+import struct, sys
+d, frames, built = sys.argv[1], int(sys.argv[2]), sys.argv[3].split()
+def found(t):
+    r = open(f"{d}/{t}.ram", "rb").read()
+    sig, ids, sub, stage, codec, ticks, moves = struct.unpack_from("<4sIBBxxIIIxxxx", r, 0x600)
+    return {"ok": sig == b"SND1", "id": "%04x:%04x" % (ids & 0xFFFF, ids >> 16), "subclass": sub,
+            "stage": stage, "codec": "%08x" % codec, "moves": moves}
+def tone(t, first=150):
+    b = open(f"{d}/{t}.snd", "rb").read()
+    left = struct.unpack("<%dh" % (len(b) // 2), b)[0::2]
+    size_ok = len(left) == (frames if not t.startswith("second") else frames - 150) * 735
+    part = left[(first if not t.startswith("second") else 0) * 735:]
+    loud = sum(1 for v in part if abs(v) > 1000)
+    signs = [v > 0 for v in part if v]
+    crossings = sum(1 for a, c in zip(signs, signs[1:]) if a != c)
+    hz = crossings / 2 / (len(part) / 44100) if part else 0
+    return size_ok, loud / max(len(part), 1), hz
+want = {("ac97", "pc"): ("8086:2415", 1), ("ac97", "q35"): ("8086:2415", 1),
+        ("hda", "pc"): ("8086:2668", 3), ("hda", "q35"): ("8086:293e", 3)}
+ok = len(built) == 2
+print(f"  CONFIG_AC97 and CONFIG_HDA in the device lists of: {' '.join(built) or 'none'}")
+for (card, m), (vid, sub) in want.items():
+    t = f"w-{card}-{m}"
+    f = found(t); size_ok, loud, hz = tone(t)
+    same = open(f"{d}/n-{card}-{m}.log").read() == open(f"{d}/{t}.log").read() \
+        and open(f"{d}/n-{card}-{m}.ram", "rb").read() == open(f"{d}/{t}.ram", "rb").read()
+    good = f["ok"] and f["id"] == vid and f["subclass"] == sub and f["stage"] == 3 and f["moves"] > 20 \
+        and size_ok and loud > 0.9 and abs(hz - 750) < 15 and same
+    ok = ok and good
+    print(f"  {card} on {m}: found {f['id']} subclass {f['subclass']}, stage {f['stage']}, codec {f['codec']}, "
+          f"{f['moves']} position changes; 735 frames a frame: {size_ok}; loud {loud:.3f} of the samples "
+          f"from frame 150, {hz:.1f} Hz; native == sandbox: {same}")
+for card in ("ac97", "hda"):
+    log = lambda t: open(f"{d}/{t}.log").read()
+    rr = log(f"rr-{card}") == log(f"w-{card}-pc") \
+        and open(f"{d}/rr-{card}.ram", "rb").read() == open(f"{d}/w-{card}-pc.ram", "rb").read()
+    tail = open(f"{d}/w-{card}-pc.log").readlines()[150:]
+    second = open(f"{d}/second-{card}.log").readlines() == tail \
+        and open(f"{d}/second-{card}.ram", "rb").read() == open(f"{d}/w-{card}-pc.ram", "rb").read()
+    _, loud2, hz2 = tone(f"second-{card}")
+    ok = ok and rr and second and loud2 > 0.9 and abs(hz2 - 750) < 15
+    print(f"  {card}: a state around every frame == straight: {rr}; a state saved at frame 150, loaded by "
+          f"another process: {second} ({hz2:.1f} Hz)")
+f = found("w-default"); size_ok, loud, hz = tone("w-default")
+quiet = f["ok"] and f["id"] == "0000:0000" and f["subclass"] == 0 and size_ok and loud == 0
+ok = ok and quiet
+print(f"  without the setting: found {f['id']}, loud {loud:.3f} of the samples")
+sys.exit(0 if ok else 1)
+PY3
+if [ $? -eq 0 ]; then
+	PASS "sound:pci - AC97 and Intel HD Audio are built in; with the sound setting the program finds the card it names on the 440FX and the Q35 and plays its 750 Hz tone through it, which is what each frame's sound holds, native == sandbox; the same through a savestate around every frame and one loaded by another process; without the setting no PCI card and silence"
+else
+	FAIL "sound:pci - the PCI sound cards are not what the program should find and play ($d)"
+fi
+
 # 4. a savestate saved and loaded around every frame changes nothing
 d="$gate/rerecord"; prepare "$d" hdd "$disk"
 sandbox_run "$d" "$frames" rr "$input" --rerecord

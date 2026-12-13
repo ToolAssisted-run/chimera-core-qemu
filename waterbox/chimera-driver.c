@@ -13,7 +13,8 @@
  * The machine is an x86 PC: one processor on TCG (QEMU's software CPU), a
  * VGA card, a PS/2 keyboard and mouse, an IDE hard disk, one CD drive (two
  * when the project has a disc for the second), a floppy drive, the PC
- * speaker, a Sound Blaster 16 with an OPL3, and SeaBIOS. Its clock is the
+ * speaker, a Sound Blaster 16 with an OPL3 (or, as the sound setting says,
+ * the OPL3 alone, an AC97 or Intel HD Audio), and SeaBIOS. Its clock is the
  * instruction count (-icount): every instruction costs 2^shift ns of machine
  * time and nothing reads the host's clock, so a frame is a fixed slice of the
  * machine's time, 1/60 s, and the same inputs give the same frames.
@@ -884,9 +885,14 @@ static int chimera_init(void)
     }
 
     /* the sound: the PC speaker always; a Sound Blaster 16 (port 0x220,
-     * IRQ 5, DMA 1 and 5) with its OPL3; or the OPL3 alone, as an AdLib */
+     * IRQ 5, DMA 1 and 5) with its OPL3; the OPL3 alone, as an AdLib; or
+     * one of two PCI cards (issue 812): an AC97 (Intel's 82801AA, QEMU's
+     * "AC97"), or Intel HD Audio (the ICH6's controller on the 440FX, the
+     * ICH9's on the Q35) with QEMU's line-out and line-in codec
+     * ("hda-duplex", the codec QEMU's own -audio model=hda gives) */
     static const Choice sounds[] = {
         { "sb16", "sb16" }, { "opl3", "opl3" }, { "speaker", "speaker" },
+        { "ac97", "ac97" }, { "hda", "hda" },
         { NULL, NULL }
     };
     char sound_buf[16];
@@ -1019,6 +1025,15 @@ static int chimera_init(void)
     }
     if (strcmp(sound, "sb16") == 0 || strcmp(sound, "opl3") == 0) {
         arg("-device"); arg("chimera-opl3,audiodev=snd0");
+    }
+    /* the PCI cards come after every other device, so the slots of the
+     * devices before them are what they were without them */
+    if (strcmp(sound, "ac97") == 0) {
+        arg("-device"); arg("AC97,audiodev=snd0");
+    }
+    if (strcmp(sound, "hda") == 0) {
+        arg("-device"); arg(q35 ? "ich9-intel-hda,id=hda" : "intel-hda,id=hda");
+        arg("-device"); arg("hda-duplex,bus=hda.0,audiodev=snd0");
     }
 
     if (getenv("CHIMERA_PRINT_ARGS")) {

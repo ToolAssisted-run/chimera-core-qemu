@@ -49,7 +49,11 @@ code model); its `qemu-system-x86_64` is `core.wbx`:
     ninja -C build/qemu-guest qemu-system-x86_64
 
 Both are configured with `--without-default-features --enable-tcg
---enable-pixman`: TCG only, no display, no sound, no network, no tools.
+--enable-pixman`: TCG only, no display, no host sound output, no network, no
+tools. The machine's devices are QEMU's default list for x86, which has the
+sound cards the `sound` setting offers (`CONFIG_SB16`, `CONFIG_ADLIB`,
+`CONFIG_AC97`, `CONFIG_HDA`; the test script checks the last two in
+`build/<build>/x86_64-softmmu-config-devices.mak`).
 `-DCHIMERA_CORE` turns the determinism patches on in both; `-DCHIMERA_GUEST`
 the sandbox's own in the guest build.
 
@@ -78,7 +82,8 @@ After changing the key table in `chimera-driver.c` or a setting, run
 `run-gate.sh` builds `build/run-wbx` (the sandbox runner) when it is missing
 or older than its source, assembles `tests/boot/inputtest.asm` into a 1 MiB
 hard disk image (and `tests/boot/cdtest.asm` into another, with three small
-test discs made by `waterbox/tests/make-iso.py`, and `tests/boot/disktest.asm` into
+test discs made by `waterbox/tests/make-iso.py`; `tests/boot/soundtest.asm`, which
+plays a tone through the AC97 or Intel HD Audio, into a third; and `tests/boot/disktest.asm` into
 sparse 1 GiB disks that it fills with 160 and 600 MiB), and runs its legs in `build/gate/<leg>`.
 `run-wbx --layout <sbrk>,<sealed>,<invisible>,<plain>,<mmap>` (MiB) runs the core in
 another memory layout than the package's; the disk:full leg uses it. With

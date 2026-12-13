@@ -745,3 +745,86 @@ plays the test disk's movie and compares the states at frames 80, 160 and
 the change it named `timers_state` and `fast_path_cache` (and heap memory
 the symbol table does not name). With each half undone on purpose it failed
 again, naming `fast_path_cache` and `timers_state` in turn.
+
+## The sound card: AC97 or Intel HD Audio (2026-12-13, issue 812)
+
+Issue ToolAssisted-run/chimera#812 asked for the AC97 and Intel HD Audio
+sound cards, which Windows and Linux have drivers for. The owner decided on
+2026-12-13 to add them as a choice of the existing `sound` setting, with the
+Sound Blaster 16 staying the default (user-decided, 2026-12-13).
+
+- **The setting.** `sound` has two more values: `ac97` (QEMU's `AC97`, an
+  Intel 82801AA, PCI 8086:2415) and `hda` (Intel HD Audio: QEMU's
+  `intel-hda`, the ICH6's controller, 8086:2668, on the 440FX, and
+  `ich9-intel-hda`, 8086:293e, on the Q35, with QEMU's `hda-duplex` codec,
+  a line out and a line in, the codec QEMU's own `-audio model=hda` gives).
+  The PC speaker is there with either, as with the others. Like every
+  `sound` value it is part of the machine, fixed for a project. DOS games
+  do not find either card; the help text says so.
+- **Where the sound goes.** Both cards play into the same `none` audio
+  backend as the Sound Blaster (`audiodev=snd0`), so what they play is in
+  the 735 stereo frames Chimera takes every frame, as before.
+- **Built in.** QEMU's default device list for x86 has `CONFIG_AC97` and
+  `CONFIG_HDA` (the configure turns default features off, not default
+  devices), so neither build needed a change; the test script checks both
+  builds' `x86_64-softmmu-config-devices.mak`.
+- **Existing projects keep their machine.** The two cards are the last
+  `-device` arguments, so with the other values QEMU gets the same
+  arguments as before.
+
+The test program `tests/boot/soundtest.asm` (a hard disk's boot sector and
+seven sectors) looks on PCI bus 0 for a card of class 04h, subclass 01h or
+03h, as a driver does, and plays a 750 Hz square wave through it by DMA. For
+the AC97: the mixer's volumes, a list of 32 buffer descriptors, the PCM out
+channel run, the last valid descriptor kept behind the current one. For Intel
+HD Audio: out of reset, the codec's id and its converter set up through the
+immediate command registers, the first output stream on a list of two
+descriptors, run. At every BIOS tick it reads the card's position and keeps
+at 0x600 what it found and how far it got. It first read the position in a
+busy loop between ticks; with Intel HD Audio the machine then ran at 1.8
+frames a second (each read of its registers from real mode goes through
+protected mode for an instant), so it now waits for the next tick with HLT.
+
+New leg `sound:pci` (test script): with `sound` `ac97` and `hda`, on the
+440FX and the Q35, the program finds 8086:2415, 8086:2668 and 8086:293e,
+reaches "playing" (codec ids 83847600 for the AC97's, 1af40022 for the HD
+Audio codec), and the position moved at 73 of 73 ticks in 240 frames; every
+frame has 735 stereo frames, and from frame 150 on 99.3% (AC97) and 100%
+(HDA) of the samples are louder than 1000, at 749.7 Hz by their zero
+crossings; native == sandbox on every frame (picture, machine time, sound,
+RAM every 60 frames) and System RAM at the end. On the 440FX, a state saved
+and loaded around every frame, and one saved at frame 150 and loaded by
+another process, give the straight run's frames and RAM, and the tone after
+the load. Without the setting the program finds no PCI sound card and every
+sample is 0.
+
+**Existing projects keep their machine.** The published code (main,
+`5f3f2e5`) and this one, both builds of each, on the same runs: the test
+script's input test disk with its typing and mouse, 240 frames, with no
+settings, `sound` `sb16`, `opl3` and `speaker`, the Q35, and the Cirrus card
+with the OPL3: every frame's picture, machine time and sound, RAM every 60
+frames and System RAM at the end the same, native and sandbox.
+
+**Broken on purpose, once each** (only `sound:pci` run, after a rebuild):
+with the AC97 not added, the program found no card with `ac97` (0000:0000,
+silence) on both machines and the leg failed; with Intel HD Audio added
+without its codec, the program found the controller but no codec answered
+(it stopped at "found"), nothing was heard, and the leg failed. Under each
+break the other card still passed every check, and with the code put back
+the leg passed again.
+
+Test results, against Chimera main `414da0c9`: the test script 13 passed,
+0 failed, 2 skipped (the FreeDOS and Linux CD legs: `QEMU_DOS_ISO` and
+`QEMU_LINUX_ISO` were not set, so they did not run); the frontend tests
+(`tests/run-frontend.sh`) 6 passed, 0 failed; Chimera's contract tests
+(`test-packages`, on this package and the PCem one) 29 passed, 0 failed. The contract tests first failed on this change: the
+Finnish, Hungarian and Polish texts had "Windows" and "Linux" in inflected
+forms, and a name must stay as it is; they were reworded.
+
+**Not tried.** No Windows or Linux driver was tried with either card: no
+guest system's driver played through them here, so that Windows' and Linux's
+drivers work with them rests on QEMU's devices being the ones QEMU offers for
+those drivers, and on the test program doing what a driver does. Only the
+first output stream of Intel HD Audio and the AC97's PCM out were played;
+recording (the line in) and the AC97's other channels were not tried, and
+nothing was measured on a game.
